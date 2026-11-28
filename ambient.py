@@ -43,7 +43,7 @@ from screen import CaptureThread, Sampler, _srgb_to_linear
 from orgb import OpenRGBClient
 from xg248q import XG248Q
 from fifine import BM38, AM8Pro
-from hidlib import Streamer
+from streamproc import ProcStreamer
 from apex3tkl import Apex3TKL
 from letterbox import Letterbox
 import logbook
@@ -362,6 +362,14 @@ class Smoother:
         return out
 
 
+def _fifine_stream(cls, name):
+    """Stream a Fifine device from its own process (see streamproc for why).
+    Opened here first so a missing device fails fast, without spawning a
+    process on every rescan."""
+    cls().close()
+    return ProcStreamer(cls, name)
+
+
 def set_low_priority(log=print):
     """BELOW_NORMAL for the whole process, so the scheduler always picks a
     game's threads first. A few ms late on an LED is invisible; a few ms late
@@ -447,9 +455,9 @@ class Engine:
         # reporting 'LED'. The LEDs answer on the 'IAP' one - verified on
         # hardware. Do not "fix" this to 0x00FF.
         self.bm38 = self._try("bm38", "Fifine BM38 arm (48)",
-                              lambda: Streamer(BM38(0x000C), "bm38"))
+                              lambda: _fifine_stream(BM38, "bm38"))
         self.am8 = self._try("am8", "Fifine AM8 Pro (12)",
-                             lambda: Streamer(AM8Pro(), "am8"))
+                             lambda: _fifine_stream(AM8Pro, "am8"))
         self._am8_light(True)
         self._discover_kbd_hid()
 
@@ -706,10 +714,10 @@ class Engine:
             self.monitor = self._try("monitor", "XG248Q backlight (3)", XG248Q)
         if self.bm38 is None:
             self.bm38 = self._try("bm38", "Fifine BM38 arm (48)",
-                              lambda: Streamer(BM38(0x000C), "bm38"))
+                              lambda: _fifine_stream(BM38, "bm38"))
         if self.am8 is None:
             self.am8 = self._try("am8", "Fifine AM8 Pro (12)",
-                             lambda: Streamer(AM8Pro(), "am8"))
+                             lambda: _fifine_stream(AM8Pro, "am8"))
             self._am8_light(True)
         self._discover_kbd_hid()
         gained = [k for k in DEVICE_KEYS if self.found.get(k) and not before[k]]
