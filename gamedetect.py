@@ -6,13 +6,13 @@ take the direct, low-latency path to the display, and it feels like fewer Hz
 even though the fps counter looks fine. The only fix is not to be attached
 while the game runs.
 
-Two signals, either is enough:
+Two signals:
   * SHQueryUserNotificationState says a Direct3D app owns the screen
     (QUNS_RUNNING_D3D_FULL_SCREEN) - exclusive-fullscreen games.
-  * The foreground window belongs to an executable in `game_processes` -
-    borderless/optimised fullscreen games Windows reports as merely "busy".
-    A fullscreen film or browser is "busy" too, so that state alone is NOT used:
-    ambient lighting should keep following a film.
+  * The foreground window's executable, matched against the per-game rules
+    in config (game_rules, see games.py) - borderless games Windows reports
+    as merely "busy". A fullscreen film or browser is "busy" too, so that
+    state alone is NOT used: ambient lighting should keep following a film.
 """
 import ctypes
 from ctypes import wintypes

@@ -48,6 +48,7 @@ from apex3tkl import Apex3TKL
 from letterbox import Letterbox
 import logbook
 import session
+import games
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
@@ -122,15 +123,14 @@ DEFAULTS = {
                                # the lights dark instead of exiting (the BM38
                                # arm can only be kept dark by a running app)
     "low_priority": True,      # run below normal priority so a game always wins
-    "pause_in_games": True,    # while a game is in front: release the screen capture
-                               # entirely and hold the lights dark. Desktop
-                               # Duplication being attached to the monitor stops
-                               # Windows giving a game its direct display path,
-                               # which feels like fewer Hz.
-    "game_processes": ["iw3mp.exe", "iw3sp.exe"],   # CoD4. Exclusive-fullscreen
-                               # D3D games are detected without being listed;
-                               # add borderless ones here (exe file names).
-    "config_version": 3,
+    "pause_in_games": True,    # an exclusive-fullscreen game with no rule in
+                               # game_rules: release the screen capture entirely
+                               # and hold the lights dark. A capture attached to
+                               # the monitor stops Windows giving a game its
+                               # direct display path, which feels like fewer Hz.
+    "game_rules": {},          # exe name -> "wgc" | "dxgi" | "gdi" | "off", applied
+                               # while that program is in front - see games.py
+    "config_version": 4,
     "enabled": {k: (k != "mouse") for k in DEVICE_KEYS},
     "device":  json.loads(json.dumps(DEFAULT_DEVICE)),
     "regions": json.loads(json.dumps(DEFAULT_REGIONS)),
@@ -171,6 +171,15 @@ def _migrate(saved):
         # - and cost a screen capture per frame, which is what games feel.
         if CFG.get("fps", 30) > 30:
             CFG["fps"] = 30
+    if ver < 4:
+        # game_processes -> game_rules. It is no longer a CFG key, so
+        # load_config left it out: read it from the saved file.
+        old = {"pause_in_games": CFG.get("pause_in_games", True),
+               "capture": CFG.get("capture", "auto"),
+               "game_processes": saved.get("game_processes"),
+               "game_rules": CFG.get("game_rules")}
+        games.migrate_v4(old)
+        CFG["game_rules"] = old["game_rules"]
     CFG["config_version"] = DEFAULTS["config_version"]
     print(f"config migrated to v{CFG['config_version']} "
           f"(previous saved as config.v{ver}.json)")
@@ -384,6 +393,13 @@ class Engine:
         self.pause_reason = ""
         self._last_session_check = 0.0
         self._session_reason = ""
+        # per-game capture (games.py): the method in force this second, the
+        # program in front, and what was recently in front for the Games window
+        self.method = CFG.get("capture", "auto")
+        self.fg_exe = ""
+        self.recent = games.RecentPrograms()
+        self._rule_note = None
+        self._bad_rules = None
         # pause reasons pushed in from outside the frame loop: "shutdown",
         # "suspend", "display off" (power.PowerWatcher) and "stopped" (hold())
         self._ext = set()
@@ -919,7 +935,9 @@ class Engine:
             self.content = (0, 0, self.C, self.R)
 
         self.cap.max_fps = CFG["fps"]       # never grab frames nobody uses
-        self.cap.set_backend(CFG.get("capture", "auto"))    # no-op unless changed
+        # the game rule's method, else the global one; no-op unless changed
+        self.cap.set_backend(self.method if self.method in ("wgc", "dxgi", "gdi")
+                             else CFG.get("capture", "auto"))
         self.grab.mode = CFG.get("quality", "vivid")
         self.grab.vividness = CFG.get("vividness", 4.0)
         self.grab.prepare(raw)
@@ -1066,14 +1084,10 @@ class Engine:
         return False
 
     def _poll_session(self):
-        """'game' / 'locked' / 'idle' / '' from the Windows session, per the settings."""
-        if CFG.get("pause_in_games", True):
-            try:
-                import gamedetect
-                if gamedetect.game_active(CFG.get("game_processes") or ()):
-                    return "game"
-            except Exception:
-                pass
+        """'game' / 'test' / 'locked' / 'idle' / '' from the Windows session,
+        per the settings. Also settles the capture method for this second."""
+        if self._resolve_method() == "off":
+            return "test" if self._test_method() else "game"
         if not CFG.get("pause_on_lock", True) and not CFG.get("idle_timeout", 0):
             return ""
         try:
@@ -1088,6 +1102,38 @@ class Engine:
             except Exception:
                 return ""
         return reason if pause else ""
+
+    def _test_method(self):
+        """The method a running capture test wants now, or None."""
+        return None
+
+    def _resolve_method(self):
+        """Pick this second's capture method from the program in front."""
+        try:
+            import gamedetect
+            fg = gamedetect.foreground_exe()
+            full = CFG.get("pause_in_games", True) and gamedetect.d3d_fullscreen()
+        except Exception:
+            fg, full = "", False
+        self.fg_exe = fg
+        self.recent.saw(fg, time.time())
+        raw = CFG.get("game_rules") or {}
+        rules = games.clean_rules(raw)
+        bad = sorted(k for k in raw if str(k).lower() not in rules)
+        if bad and bad != self._bad_rules:
+            self.log(f"game    : ignoring rules with an unknown method: {', '.join(bad)}")
+        self._bad_rules = bad
+        method = games.resolve_method(fg, rules, full, CFG.get("pause_in_games", True),
+                                      CFG.get("capture", "auto"), self._test_method())
+        note = (fg, method) if fg in rules else None
+        if note != self._rule_note:
+            if note:
+                self.log(f"game    : {fg} in front - capture {method}")
+            elif self._rule_note:
+                self.log(f"game    : {self._rule_note[0]} left - capture {method}")
+            self._rule_note = note
+        self.method = method
+        return method
 
     def _check_session(self):
         """Blackout while locked, idle, asleep, shutting down or held.

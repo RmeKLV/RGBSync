@@ -321,12 +321,11 @@ class App:
             ttk.Radiobutton(row, text=txt, value=val, variable=self.capture,
                             command=self._set_capture).pack(side="left", padx=(0, 10))
         self.cap_hint = self._hint(card, "", pady=(4, 6))
-        self._check(card, "Release capture while a game is in front",
+        self._check(card, "Lights off for full-screen games with no rule",
                     lambda: CFG.get("pause_in_games", True),
                     lambda on: CFG.__setitem__("pause_in_games", on),
-                    "Lights go dark while a full-screen game runs, and the capture is "
-                    "dropped entirely. Only for games that stutter with any capture on. "
-                    "Borderless games: add the exe name to game_processes in config.json.")
+                    "Exclusive-fullscreen games not in the Games list go dark and the "
+                    "capture is released. Games in the list follow their own rule.")
         self._set_capture(log=False)
 
         ttk.Label(tab_beh, text="Settings are saved automatically.",
