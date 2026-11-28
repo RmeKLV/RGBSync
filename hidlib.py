@@ -161,16 +161,19 @@ class Streamer:
 
     Here the engine only hands over the latest colours (set_colors) and this
     thread sends whatever is current every 1/MAX_FPS on fixed deadlines, the
-    way Genie does. It runs at raised priority inside our below-normal
-    process: a few small USB writes a second, so it can't cost a game anything,
-    but it won't be starved by one either.
+    way Genie does. It runs time-critical (base priority 15) inside our
+    below-normal process: a few small USB writes a second, so it can't cost a
+    game anything. HIGHEST was not enough - in a below-normal process that is
+    only base 8, same as any ordinary thread, and with every core busy it sat
+    waiting for Windows' starvation boost, 2-4 s at a time, long enough for the
+    devices to drop back to their own effect.
 
     Drop-in for the device: set_colors / fill / close, everything else passes
     through. A write error is re-raised from the next set_colors call so the
     engine's fault counting still sees it.
     """
 
-    THREAD_PRIORITY_HIGHEST = 2
+    THREAD_PRIORITY_TIME_CRITICAL = 15
 
     def __init__(self, dev, name="stream"):
         import threading
@@ -215,7 +218,7 @@ class Streamer:
             k32 = ctypes.windll.kernel32
             k32.GetCurrentThread.restype = ctypes.c_void_p
             k32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            k32.SetThreadPriority(k32.GetCurrentThread(), self.THREAD_PRIORITY_HIGHEST)
+            k32.SetThreadPriority(k32.GetCurrentThread(), self.THREAD_PRIORITY_TIME_CRITICAL)
         except Exception:
             pass
         nxt = time.perf_counter()
