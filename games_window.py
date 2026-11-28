@@ -13,10 +13,11 @@ from games import METHODS, clean_rules
 BG, PANEL, FG, MUTED = "#16181d", "#1e2128", "#e6e8ec", "#8b93a1"
 ACCENT = "#5b8cff"
 
-LABELS = {"wgc": "WGC", "dxgi": "DXGI", "gdi": "GDI", "off": "Off"}
+# the same names as the radio buttons on the Behaviour tab
+LABELS = {"wgc": "Graphics Capture", "dxgi": "Desktop Duplication", "gdi": "GDI", "off": "Off"}
 BY_LABEL = {v: k for k, v in LABELS.items()}
 EXE_RE = re.compile(r"^[\w.\- ]+\.exe$", re.I)
-COLUMNS = (("method", "Method", 150), ("avg", "Avg", 55), ("low1", "1% low", 60),
+COLUMNS = (("method", "Method", 210), ("avg", "Avg", 55), ("low1", "1% low", 60),
            ("low01", "0.1% low", 65), ("min", "Min", 50), ("max", "Max", 50),
            ("stut", "Stutter/min", 85), ("direct", "Direct", 60))
 
@@ -36,7 +37,7 @@ class GamesWindow(tk.Toplevel):
         self.get_engine = get_engine
         self.title("Games")
         self.configure(bg=BG)
-        self.geometry("720x640")
+        self.geometry("780x640")
         self.minsize(660, 560)
         self._style()
         self._pm = presentmon.find_presentmon(CFG.get("presentmon_path", ""))
@@ -178,7 +179,7 @@ class GamesWindow(tk.Toplevel):
             ttk.Label(r, text=exe, style="Card.TLabel", width=26).pack(side="left")
             var = tk.StringVar(value=LABELS[method])
             box = ttk.Combobox(r, textvariable=var, values=[LABELS[m] for m in METHODS],
-                               state="readonly", width=8, style="Games.TCombobox")
+                               state="readonly", width=18, style="Games.TCombobox")
             box.pack(side="left")
             box.bind("<<ComboboxSelected>>",
                      lambda _e, x=exe, v=var: self._set_method(x, BY_LABEL[v.get()]))
