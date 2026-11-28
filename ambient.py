@@ -49,6 +49,8 @@ from letterbox import Letterbox
 import logbook
 import session
 import games
+import gametest
+import presentmon
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
@@ -400,6 +402,9 @@ class Engine:
         self.recent = games.RecentPrograms()
         self._rule_note = None
         self._bad_rules = None
+        self.test = None            # gametest.TestRun while/after a capture test
+        self._test_pm = ("", "")    # (PresentMon path, version) of that test
+        self._test_logged = None
         # pause reasons pushed in from outside the frame loop: "shutdown",
         # "suspend", "display off" (power.PowerWatcher) and "stopped" (hold())
         self._ext = set()
@@ -1003,6 +1008,7 @@ class Engine:
                     self._log_stalls()
             time.sleep(max(0.0, 1.0 / max(1, CFG["fps"]) - dt))
         self.running = False
+        self.cancel_test("stopped")
         self._run_calls()                    # nothing queued may be left hanging
         self.blackout()
 
@@ -1103,9 +1109,63 @@ class Engine:
                 return ""
         return reason if pause else ""
 
+    TEST_RESULTS = os.path.join(logbook.LOG_DIR, "game_tests.json")
+
     def _test_method(self):
         """The method a running capture test wants now, or None."""
-        return None
+        return self.test.method if self.test else None
+
+    def start_test(self, exe):
+        """Begin a Test methods run for `exe`. -> "" or why it can't start."""
+        exe = (exe or "").strip().lower()
+        if not exe:
+            return "pick a game first"
+        if self.test and self.test.active:
+            return f"a test for {self.test.exe} is already running"
+        pm = presentmon.find_presentmon(CFG.get("presentmon_path", ""))
+        if not pm:
+            if CFG.get("presentmon_path"):
+                self.log(f"test    : presentmon_path not found: {CFG['presentmon_path']}")
+            return "PresentMon not found"
+        try:
+            self.test = gametest.TestRun(exe, presentmon.PresentMonRun(pm[0], exe))
+        except Exception as e:
+            return f"PresentMon did not start: {type(e).__name__}: {e}"
+        self._test_pm, self._test_logged = pm, None
+        self.log(f"test    : {exe} - PresentMon {pm[1] or '?'}, waiting for the game")
+        return ""
+
+    def cancel_test(self, why=""):
+        if self.test and self.test.active:
+            self.test.cancel()
+            self.log(f"test    : {self.test.exe} cancelled" + (f" ({why})" if why else ""))
+
+    def _tick_test(self, fg):
+        t = self.test
+        was = t.active
+        t.tick(fg)
+        if t.state == "running" and self._test_logged != t.step:
+            self._test_logged = t.step
+            self.log(t.status)
+        if not was or t.active:
+            return
+        if t.state == "failed":
+            self.log(f"test    : {t.message}")
+            return
+        if t.state != "done":
+            return
+        res = t.results()
+        try:
+            gametest.save_result(self.TEST_RESULTS, t.exe, self._test_pm[1], res,
+                                 time.strftime("%Y-%m-%d %H:%M"))
+        except OSError as e:
+            self.log(f"test    : could not save results: {e}")
+        for m, r in res.items():
+            self.log(f"test    : {t.exe} {m:4}: avg {r['avg']:.0f}  1% {r['low1']:.0f}  "
+                     f"0.1% {r['low01']:.0f}  stutter {r['stutters_per_min']:.1f}/min  "
+                     f"direct {r['direct_pct']:.0f}%" + ("" if r["enough"] else "  (not enough data)"))
+        best = gametest.best_method(res)
+        self.log(f"test    : {t.exe} done" + (f" - best: {best}" if best else ""))
 
     def _resolve_method(self):
         """Pick this second's capture method from the program in front."""
@@ -1117,6 +1177,12 @@ class Engine:
             fg, full = "", False
         self.fg_exe = fg
         self.recent.saw(fg, time.time())
+        if self.test:
+            try:
+                self._tick_test(fg)
+            except Exception as e:
+                self.log(f"test    : error: {type(e).__name__}: {e}")
+                self.cancel_test("error")
         raw = CFG.get("game_rules") or {}
         rules = games.clean_rules(raw)
         bad = sorted(k for k in raw if str(k).lower() not in rules)
@@ -1145,6 +1211,8 @@ class Engine:
             self._session_reason = self._poll_session()
         reason = self._ext_reason() or self._session_reason
         pause = bool(reason)
+        if self.test and self.test.active and gametest.should_cancel(reason):
+            self.cancel_test(reason)
 
         if pause and (not self.paused or self._need_dark):
             if not self.paused or reason != self.pause_reason:
@@ -1199,6 +1267,7 @@ class Engine:
                     pass
 
     def close(self):
+        self.cancel_test("closing")         # never leave PresentMon running
         if self.power:
             self.power.stop()
         self.blackout()
