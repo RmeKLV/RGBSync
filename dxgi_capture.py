@@ -23,6 +23,10 @@ top-down - so Sampler, Letterbox and everything downstream are unchanged.
 import ctypes, uuid, struct
 from ctypes import c_void_p, POINTER, byref
 
+# a game switching display mode (CS2 at 1440x1080, say): the capture thread
+# rebuilds the grabber for the new size instead of counting it as a failure
+from screen import ResolutionChanged  # noqa: F401
+
 # Explicit widths, not wintypes/c_long: those follow the platform's C `long`,
 # and every one of these is 32-bit in the Windows ABI.
 c_uint = ctypes.c_uint32
@@ -352,7 +356,10 @@ class DXGIGrabber:
         desktop's format changed). Shared with the WGC backend."""
         d = D3D11_TEXTURE2D_DESC()
         _call(tex, _TEX2D_GETDESC, None, (POINTER(D3D11_TEXTURE2D_DESC), byref(d)))
-        if d.Format not in _BPP or d.Width != self.sw or d.Height != self.sh:
+        if d.Width != self.sw or d.Height != self.sh:
+            raise ResolutionChanged(f"desktop is now {d.Width}x{d.Height}, "
+                                    f"was {self.sw}x{self.sh}")
+        if d.Format not in _BPP:
             raise OSError(f"desktop texture is format {d.Format}, "
                           f"{d.Width}x{d.Height} - expected "
                           f"{self.sw}x{self.sh} BGRA8 or FP16 "

@@ -181,6 +181,8 @@ class Streamer:
         self._halt = threading.Event()
         self.period = 1.0 / max(1, dev.MAX_FPS)
         self.late = 0                       # sends that missed their deadline by a full period
+        self._gap = 0.0                     # longest time between two sends, since last asked
+        self._slow_write = 0.0              # longest single send, since last asked
         self._thread = threading.Thread(target=self._run, daemon=True, name=name)
         self._thread.start()
 
@@ -217,15 +219,21 @@ class Streamer:
         except Exception:
             pass
         nxt = time.perf_counter()
+        sent = None
         while not self._halt.is_set():
             colors = self._colors
             if colors is not None:
+                t = time.perf_counter()
+                if sent is not None:
+                    self._gap = max(self._gap, t - sent)
+                sent = t
                 try:
                     with self._lock:
                         if self.dev.dev:
                             self.dev.set_colors(colors, force=True)
                 except Exception as e:
                     self._error = e
+                self._slow_write = max(self._slow_write, time.perf_counter() - t)
             nxt += self.period
             now = time.perf_counter()
             if now > nxt + self.period:     # fell behind (suspend, stall): resync
@@ -233,6 +241,13 @@ class Streamer:
                 nxt = now
             else:
                 self._halt.wait(max(0.0, nxt - now))
+
+    def take_stall(self):
+        """-> (longest gap between sends, longest single send) in seconds since
+        the last call, then reset. A gap far above the period is the device
+        going without frames - long enough and it shows its own effect."""
+        gap, slow, self._gap, self._slow_write = self._gap, self._slow_write, 0.0, 0.0
+        return gap, slow
 
     def close(self):
         self._halt.set()

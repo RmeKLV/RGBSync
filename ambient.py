@@ -982,10 +982,29 @@ class Engine:
                     cpu_t, cpu_c = now_t, now_c
                 if n >= 300:
                     n, t0, worst = 0, time.perf_counter(), 0.0
+                    self._log_stalls()
             time.sleep(max(0.0, 1.0 / max(1, CFG["fps"]) - dt))
         self.running = False
         self._run_calls()                    # nothing queued may be left hanging
         self.blackout()
+
+    STALL_LOG_SEC = 0.25    # a Fifine stream gap this long gets a log line
+
+    def _log_stalls(self):
+        """Log any pause in the Fifine streams. Without frames they fall back
+        to their own colours for a moment, which looks like a crash; this
+        says how long the gap was and whether the USB write itself blocked
+        (slow send) or the stream thread was not scheduled (gap only)."""
+        for key in ("bm38", "am8"):
+            d = getattr(self, key, None)
+            take = getattr(d, "take_stall", None) if d is not None else None
+            if take is None:
+                continue
+            gap, slow = take()
+            if gap >= self.STALL_LOG_SEC:
+                self.log(f"{key}: stream paused {gap * 1000:.0f} ms "
+                         f"(slowest send {slow * 1000:.0f} ms, "
+                         f"capture {self.cap.backend}, cpu {self.cpu_pct:.0f}%)")
 
     def _maybe_rescan(self):
         every = CFG.get("rescan_sec", 20)

@@ -189,8 +189,8 @@ class WGCGrabber(DXGIGrabber):
             _hr(_call(frame, _FRAME_GET_CONTENTSIZE, c_long,
                       (POINTER(SizeInt32), byref(size))), "get_ContentSize")
             if size.Width != self.sw or size.Height != self.sh:
-                raise OSError(f"capture content is {size.Width}x{size.Height}, "
-                              f"expected {self.sw}x{self.sh} (resolution changed?)")
+                raise dx.ResolutionChanged(f"desktop is now {size.Width}x{size.Height}, "
+                                           f"was {self.sw}x{self.sh}")
             surf = c_void_p()
             _hr(_call(frame, _FRAME_GET_SURFACE, c_long, (POINTER(c_void_p), byref(surf))),
                 "get_Surface")

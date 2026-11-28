@@ -7,6 +7,12 @@ That lets device writes overlap with capture instead of queueing behind it.
 import ctypes, threading, time
 from ctypes import wintypes
 
+
+class ResolutionChanged(OSError):
+    """Raised by a grabber whose desktop size changed under it. Defined here
+    so screen.py needs no D3D import; dxgi_capture re-exports it."""
+
+
 user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
 try:
     ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
@@ -207,6 +213,8 @@ class CaptureThread(threading.Thread):
     """
 
     REBUILD_AFTER = 10      # consecutive failed grabs before recreating the grabber
+    FALLBACK_WINDOW = 60.0  # a second rebuild within this many seconds -> GDI
+    RETRY_WANTED_SEC = 30.0 # on a GDI fallback, try the chosen method again this often
 
     def __init__(self, cols=48, rows=27, max_fps=30, backend="auto", log=None):
         super().__init__(daemon=True)
@@ -226,33 +234,42 @@ class CaptureThread(threading.Thread):
         self.screen_size = (0, 0)
 
     def run(self):
-        g = self._open(self.want_backend)
-        n, t0, spent, fails, rebuilt = 0, time.perf_counter(), 0.0, 0, False
-        try:
-            while not self._halt.is_set():
+        g = None
+        n, t0, spent, fails = 0, time.perf_counter(), 0.0, 0
+        # A GDI fallback used to be permanent: the second rebuild of a session
+        # dropped to GDI for good. A game that runs at its own resolution
+        # (CS2 at 1440x1080) changes display mode on every launch and alt-tab,
+        # so a couple of alt-tabs left the app on GDI - slow enough to make
+        # the game stutter, and blind to some fullscreen games.
+        rebuilt_at = -1e9           # last rebuild after repeated failures
+        fallback_at = 0.0           # when we fell back to GDI; 0 = not on a fallback
+        resized_at = 0.0            # last rebuild for a resolution change
+        while not self._halt.is_set():
+            try:
                 if self._switch.is_set():
                     # method changed from the settings: drop the old grabber and
-                    # let the reopen below build the new one (rebuilt is reset so
-                    # a fresh choice gets its normal fallback budget)
+                    # let the reopen below build the new one, with a fresh
+                    # fallback budget
                     self._switch.clear()
-                    if g is not None:
-                        g.close()
-                        g = None
-                    rebuilt, fails = False, 0
+                    g = self._close(g)
+                    fails, rebuilt_at, fallback_at = 0, -1e9, 0.0
                 if self._paused.is_set():
                     # Let go of the screen entirely. A live Desktop Duplication
                     # keeps DWM compositing for it even if nobody acquires
                     # frames, and that is what costs a game its direct path.
-                    if g is not None:
-                        g.close()
-                        g = None
+                    g = self._close(g)
                     self.fps = 0.0
                     time.sleep(0.1)
                     n, t0, spent = 0, time.perf_counter(), 0.0
                     continue
+                if g is not None and fallback_at and                         time.time() - fallback_at > self.RETRY_WANTED_SEC:
+                    # GDI was a stopgap: give the chosen method another go
+                    # (a further failure soon after falls back again)
+                    g = self._close(g)
+                    fallback_at = 0.0
                 if g is None:
                     try:
-                        g = self._open(self.want_backend)
+                        g = self._open("gdi" if fallback_at else self.want_backend)
                     except Exception as e:
                         self.log(f"capture : reopen failed: {e}")
                         time.sleep(0.5)
@@ -261,18 +278,31 @@ class CaptureThread(threading.Thread):
                 try:
                     raw = g.grab()
                     fails = 0
+                except ResolutionChanged as e:
+                    # A display mode change. Rebuild for the new size at once,
+                    # on the chosen method: it is not a fault and must not
+                    # count towards the GDI fallback.
+                    self.log(f"capture : {e} - restarting {g.backend}")
+                    g = self._close(g)
+                    if time.time() - resized_at < 1.0:
+                        time.sleep(0.3)     # mode still settling: don't spin
+                    resized_at = time.time()
+                    continue
                 except Exception as e:
                     fails += 1
                     if fails == 1:
                         self.log(f"capture : {g.backend} grab failed: {e}")
                     if fails >= self.REBUILD_AFTER:
-                        # resolution/HDR change, driver reset... start over;
-                        # if DXGI/WGC already got one rebuild, stay on GDI
-                        g.close()
-                        want = "gdi" if (rebuilt and g.backend in ("dxgi", "wgc")) \
-                            else self.want_backend
-                        g = self._open(want)
-                        rebuilt, fails = True, 0
+                        # HDR change, driver reset... start over; if DXGI/WGC
+                        # needed a rebuild a moment ago too, use GDI for a while
+                        backend = g.backend
+                        g = self._close(g)
+                        now = time.time()
+                        if backend in ("dxgi", "wgc") and                                 now - rebuilt_at < self.FALLBACK_WINDOW:
+                            fallback_at = now
+                            self.log(f"capture : {backend} keeps failing - GDI for "
+                                     f"{self.RETRY_WANTED_SEC:.0f}s, then {backend} again")
+                        rebuilt_at, fails = now, 0
                     time.sleep(0.2)
                     continue
                 spent += time.perf_counter() - t
@@ -287,9 +317,22 @@ class CaptureThread(threading.Thread):
                     n, t0, spent = 0, time.perf_counter(), 0.0
                 dt = time.perf_counter() - t
                 time.sleep(max(0.0, 1.0 / max(1, self.max_fps) - dt))
-        finally:
-            if g is not None:
+            except Exception as e:
+                # Nothing may end this thread: if it dies, latest() hands out
+                # the same frame forever and every light freezes on it.
+                self.log(f"capture : error: {type(e).__name__}: {e} - restarting")
+                g = self._close(g)
+                time.sleep(1.0)
+        self._close(g)
+
+    @staticmethod
+    def _close(g):
+        if g is not None:
+            try:
                 g.close()
+            except Exception:
+                pass
+        return None
 
     def _open(self, backend):
         g, note = make_grabber(self.cols, self.rows, backend)
