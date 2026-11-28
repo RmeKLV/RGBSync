@@ -15,6 +15,7 @@ from ambient import CFG, Engine, load_config, save_config
 from layout_editor import LayoutEditor, DEVICES, COLOR
 from prereq_window import PrereqWindow
 from tuning_window import TuningWindow
+from games_window import GamesWindow
 
 BG      = "#16181d"
 PANEL   = "#1e2128"
@@ -88,6 +89,7 @@ class App:
         self.editor = None
         self.prereqs = None
         self.tuning = None
+        self.games = None
 
         root.title("RGB Screen Sync")
         root.configure(bg=BG)
@@ -321,12 +323,15 @@ class App:
             ttk.Radiobutton(row, text=txt, value=val, variable=self.capture,
                             command=self._set_capture).pack(side="left", padx=(0, 10))
         self.cap_hint = self._hint(card, "", pady=(4, 6))
-        self._check(card, "Release capture while a game is in front",
+        self._check(card, "Lights off for full-screen games with no rule",
                     lambda: CFG.get("pause_in_games", True),
                     lambda on: CFG.__setitem__("pause_in_games", on),
-                    "Lights go dark while a full-screen game runs, and the capture is "
-                    "dropped entirely. Only for games that stutter with any capture on. "
-                    "Borderless games: add the exe name to game_processes in config.json.")
+                    "Exclusive-fullscreen games not in the Games list go dark and the "
+                    "capture is released. Games in the list follow their own rule.")
+        ttk.Button(card, text="Games...", style="Ghost.TButton",
+                   command=self.open_games).pack(anchor="w", pady=(4, 0))
+        self._hint(card, "A capture method per game, and a test that measures each "
+                         "method's fps and stutters in that game.", pady=(4, 0))
         self._set_capture(log=False)
 
         ttk.Label(tab_beh, text="Settings are saved automatically.",
@@ -404,6 +409,11 @@ class App:
         if self.tuning and self.tuning.winfo_exists():
             self.tuning.lift(); self.tuning.focus_force(); return
         self.tuning = TuningWindow(self.root, lambda: self.engine)
+
+    def open_games(self):
+        if self.games and self.games.winfo_exists():
+            self.games.lift(); self.games.focus_force(); return
+        self.games = GamesWindow(self.root, lambda: self.engine)
 
     def open_logs(self):
         try:

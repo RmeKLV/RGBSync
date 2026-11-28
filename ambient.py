@@ -48,6 +48,9 @@ from apex3tkl import Apex3TKL
 from letterbox import Letterbox
 import logbook
 import session
+import games
+import gametest
+import presentmon
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
@@ -122,15 +125,14 @@ DEFAULTS = {
                                # the lights dark instead of exiting (the BM38
                                # arm can only be kept dark by a running app)
     "low_priority": True,      # run below normal priority so a game always wins
-    "pause_in_games": True,    # while a game is in front: release the screen capture
-                               # entirely and hold the lights dark. Desktop
-                               # Duplication being attached to the monitor stops
-                               # Windows giving a game its direct display path,
-                               # which feels like fewer Hz.
-    "game_processes": ["iw3mp.exe", "iw3sp.exe"],   # CoD4. Exclusive-fullscreen
-                               # D3D games are detected without being listed;
-                               # add borderless ones here (exe file names).
-    "config_version": 3,
+    "pause_in_games": True,    # an exclusive-fullscreen game with no rule in
+                               # game_rules: release the screen capture entirely
+                               # and hold the lights dark. A capture attached to
+                               # the monitor stops Windows giving a game its
+                               # direct display path, which feels like fewer Hz.
+    "game_rules": {},          # exe name -> "wgc" | "dxgi" | "gdi" | "off", applied
+                               # while that program is in front - see games.py
+    "config_version": 4,
     "enabled": {k: (k != "mouse") for k in DEVICE_KEYS},
     "device":  json.loads(json.dumps(DEFAULT_DEVICE)),
     "regions": json.loads(json.dumps(DEFAULT_REGIONS)),
@@ -171,6 +173,15 @@ def _migrate(saved):
         # - and cost a screen capture per frame, which is what games feel.
         if CFG.get("fps", 30) > 30:
             CFG["fps"] = 30
+    if ver < 4:
+        # game_processes -> game_rules. It is no longer a CFG key, so
+        # load_config left it out: read it from the saved file.
+        old = {"pause_in_games": CFG.get("pause_in_games", True),
+               "capture": CFG.get("capture", "auto"),
+               "game_processes": saved.get("game_processes"),
+               "game_rules": CFG.get("game_rules")}
+        games.migrate_v4(old)
+        CFG["game_rules"] = old["game_rules"]
     CFG["config_version"] = DEFAULTS["config_version"]
     print(f"config migrated to v{CFG['config_version']} "
           f"(previous saved as config.v{ver}.json)")
@@ -384,6 +395,16 @@ class Engine:
         self.pause_reason = ""
         self._last_session_check = 0.0
         self._session_reason = ""
+        # per-game capture (games.py): the method in force this second, the
+        # program in front, and what was recently in front for the Games window
+        self.method = CFG.get("capture", "auto")
+        self.fg_exe = ""
+        self.recent = games.RecentPrograms()
+        self._rule_note = None
+        self._bad_rules = None
+        self.test = None            # gametest.TestRun while/after a capture test
+        self._test_pm = ("", "")    # (PresentMon path, version) of that test
+        self._test_logged = None
         # pause reasons pushed in from outside the frame loop: "shutdown",
         # "suspend", "display off" (power.PowerWatcher) and "stopped" (hold())
         self._ext = set()
@@ -919,7 +940,9 @@ class Engine:
             self.content = (0, 0, self.C, self.R)
 
         self.cap.max_fps = CFG["fps"]       # never grab frames nobody uses
-        self.cap.set_backend(CFG.get("capture", "auto"))    # no-op unless changed
+        # the game rule's method, else the global one; no-op unless changed
+        self.cap.set_backend(self.method if self.method in ("wgc", "dxgi", "gdi")
+                             else CFG.get("capture", "auto"))
         self.grab.mode = CFG.get("quality", "vivid")
         self.grab.vividness = CFG.get("vividness", 4.0)
         self.grab.prepare(raw)
@@ -982,10 +1005,30 @@ class Engine:
                     cpu_t, cpu_c = now_t, now_c
                 if n >= 300:
                     n, t0, worst = 0, time.perf_counter(), 0.0
+                    self._log_stalls()
             time.sleep(max(0.0, 1.0 / max(1, CFG["fps"]) - dt))
         self.running = False
+        self.cancel_test("stopped")
         self._run_calls()                    # nothing queued may be left hanging
         self.blackout()
+
+    STALL_LOG_SEC = 0.25    # a Fifine stream gap this long gets a log line
+
+    def _log_stalls(self):
+        """Log any pause in the Fifine streams. Without frames they fall back
+        to their own colours for a moment, which looks like a crash; this
+        says how long the gap was and whether the USB write itself blocked
+        (slow send) or the stream thread was not scheduled (gap only)."""
+        for key in ("bm38", "am8"):
+            d = getattr(self, key, None)
+            take = getattr(d, "take_stall", None) if d is not None else None
+            if take is None:
+                continue
+            gap, slow = take()
+            if gap >= self.STALL_LOG_SEC:
+                self.log(f"{key}: stream paused {gap * 1000:.0f} ms "
+                         f"(slowest send {slow * 1000:.0f} ms, "
+                         f"capture {self.cap.backend}, cpu {self.cpu_pct:.0f}%)")
 
     def _maybe_rescan(self):
         every = CFG.get("rescan_sec", 20)
@@ -1047,14 +1090,10 @@ class Engine:
         return False
 
     def _poll_session(self):
-        """'game' / 'locked' / 'idle' / '' from the Windows session, per the settings."""
-        if CFG.get("pause_in_games", True):
-            try:
-                import gamedetect
-                if gamedetect.game_active(CFG.get("game_processes") or ()):
-                    return "game"
-            except Exception:
-                pass
+        """'game' / 'test' / 'locked' / 'idle' / '' from the Windows session,
+        per the settings. Also settles the capture method for this second."""
+        if self._resolve_method() == "off":
+            return "test" if self._test_method() else "game"
         if not CFG.get("pause_on_lock", True) and not CFG.get("idle_timeout", 0):
             return ""
         try:
@@ -1070,6 +1109,98 @@ class Engine:
                 return ""
         return reason if pause else ""
 
+    TEST_RESULTS = os.path.join(logbook.LOG_DIR, "game_tests.json")
+
+    def _test_method(self):
+        """The method a running capture test wants now, or None."""
+        return self.test.method if self.test else None
+
+    def start_test(self, exe):
+        """Begin a Test methods run for `exe`. -> "" or why it can't start."""
+        exe = (exe or "").strip().lower()
+        if not exe:
+            return "pick a game first"
+        if self.test and self.test.active:
+            return f"a test for {self.test.exe} is already running"
+        pm = presentmon.find_presentmon(CFG.get("presentmon_path", ""))
+        if not pm:
+            if CFG.get("presentmon_path"):
+                self.log(f"test    : presentmon_path not found: {CFG['presentmon_path']}")
+            return "PresentMon not found"
+        try:
+            self.test = gametest.TestRun(exe, presentmon.PresentMonRun(pm[0], exe))
+        except Exception as e:
+            return f"PresentMon did not start: {type(e).__name__}: {e}"
+        self._test_pm, self._test_logged = pm, None
+        self.log(f"test    : {exe} - PresentMon {pm[1] or '?'}, waiting for the game")
+        return ""
+
+    def cancel_test(self, why=""):
+        if self.test and self.test.active:
+            self.test.cancel()
+            self.log(f"test    : {self.test.exe} cancelled" + (f" ({why})" if why else ""))
+
+    def _tick_test(self, fg):
+        t = self.test
+        was = t.active
+        t.tick(fg)
+        if t.state == "running" and self._test_logged != t.step:
+            self._test_logged = t.step
+            self.log(t.status)
+        if not was or t.active:
+            return
+        if t.state == "failed":
+            self.log(f"test    : {t.message}")
+            return
+        if t.state != "done":
+            return
+        res = t.results()
+        try:
+            gametest.save_result(self.TEST_RESULTS, t.exe, self._test_pm[1], res,
+                                 time.strftime("%Y-%m-%d %H:%M"))
+        except OSError as e:
+            self.log(f"test    : could not save results: {e}")
+        for m, r in res.items():
+            self.log(f"test    : {t.exe} {m:4}: avg {r['avg']:.0f}  1% {r['low1']:.0f}  "
+                     f"0.1% {r['low01']:.0f}  stutter {r['stutters_per_min']:.1f}/min  "
+                     f"direct {r['direct_pct']:.0f}%" + ("" if r["enough"] else "  (not enough data)"))
+        best = gametest.best_method(res)
+        self.log(f"test    : {t.exe} done" + (f" - best: {best}" if best else ""))
+
+    def _resolve_method(self):
+        """Pick this second's capture method from the program in front."""
+        try:
+            import gamedetect
+            fg = gamedetect.foreground_exe()
+            full = CFG.get("pause_in_games", True) and gamedetect.d3d_fullscreen()
+        except Exception:
+            fg, full = "", False
+        self.fg_exe = fg
+        self.recent.saw(fg, time.time())
+        if self.test:
+            try:
+                self._tick_test(fg)
+            except Exception as e:
+                self.log(f"test    : error: {type(e).__name__}: {e}")
+                self.cancel_test("error")
+        raw = CFG.get("game_rules") or {}
+        rules = games.clean_rules(raw)
+        bad = sorted(k for k in raw if str(k).lower() not in rules)
+        if bad and bad != self._bad_rules:
+            self.log(f"game    : ignoring rules with an unknown method: {', '.join(bad)}")
+        self._bad_rules = bad
+        method = games.resolve_method(fg, rules, full, CFG.get("pause_in_games", True),
+                                      CFG.get("capture", "auto"), self._test_method())
+        note = (fg, method) if fg in rules else None
+        if note != self._rule_note:
+            if note:
+                self.log(f"game    : {fg} in front - capture {method}")
+            elif self._rule_note:
+                self.log(f"game    : {self._rule_note[0]} left - capture {method}")
+            self._rule_note = note
+        self.method = method
+        return method
+
     def _check_session(self):
         """Blackout while locked, idle, asleep, shutting down or held.
 
@@ -1080,6 +1211,8 @@ class Engine:
             self._session_reason = self._poll_session()
         reason = self._ext_reason() or self._session_reason
         pause = bool(reason)
+        if self.test and self.test.active and gametest.should_cancel(reason):
+            self.cancel_test(reason)
 
         if pause and (not self.paused or self._need_dark):
             if not self.paused or reason != self.pause_reason:
@@ -1134,6 +1267,7 @@ class Engine:
                     pass
 
     def close(self):
+        self.cancel_test("closing")         # never leave PresentMon running
         if self.power:
             self.power.stop()
         self.blackout()

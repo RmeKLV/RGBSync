@@ -1,0 +1,7 @@
+Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,TimeInMs,MsBetweenSimulationStart,MsBetweenPresents,MsBetweenDisplayChange,MsInPresentAPI,MsRenderPresentLatency,MsUntilDisplayed,MsPCLatency,CPUStartTimeInMs,MsBetweenAppStart,MsCPUBusy,MsCPUWait,MsGPULatency,MsGPUTime,MsGPUBusy,MsGPUWait,MsAnimationError,AnimationTime,MsAllInputToPhotonLatency,MsClickToPhotonLatency
+cs2.exe,4242,0x1,DXGI,0,512,1,Hardware: Independent Flip,1000.0,NA,6.9400,6.9400,0.1,1.0,2.0,NA,993.0,6.94,5.0,1.94,0.5,4.0,4.0,0.0,NA,NA,NA,NA
+cs2.exe,4242,0x1,DXGI,0,512,1,Hardware: Independent Flip,1006.9,NA,6.9100,6.9100,0.1,1.0,2.0,NA,1000.0,6.91,5.0,1.91,0.5,4.0,4.0,0.0,NA,NA,NA,NA
+CS2.exe,4242,0x1,DXGI,0,512,1,Composed: Flip,1013.9,NA,7.0200,NA,0.1,1.0,2.0,NA,1006.9,7.02,5.0,2.02,0.5,4.0,4.0,0.0,NA,NA,NA,NA
+claude.exe,17888,0x0,Other,-1,0,0,Composed: Flip,438.4078,NA,335.80709999999999,NA,0.0,0.35,NA,NA,102.6,335.8,335.8,0.0,0.0,0.0,0.0,0.0,NA,NA,NA,NA
+cs2.exe,4242,0x1,DXGI,0,512,1,Hardware: Independent Flip,1020.9,NA,NA,NA,0.1,1.0,2.0,NA,1013.9,NA,5.0,2.0,0.5,4.0,4.0,0.0,NA,NA,NA,NA
+<unknown>,0,0x0,Other,-1,0,0,Composed: Flip,1027.0,NA,16.6700,NA,0.0,0.0,NA,NA,1010.0,16.67,0.0,0.0,0.0,0.0,0.0,0.0,NA,NA,NA,NA
