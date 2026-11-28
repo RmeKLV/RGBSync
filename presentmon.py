@@ -158,6 +158,8 @@ class PresentMonRun:
         self.path, self.exe = path, exe
         self.proc = None
         self._rows = []
+        self._err = []                  # last stderr lines, for exit_info
+        self._code = None
         self._lock = threading.Lock()
 
     def start(self):
@@ -167,9 +169,29 @@ class PresentMonRun:
             # present (a launcher, a differently named exe)
             [self.path, "--output_stdout",
              "--no_console_stats", "--stop_existing_session", "--session_name", SESSION],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
             text=True, bufsize=1, creationflags=self.CREATE_NO_WINDOW)
         threading.Thread(target=self._read, daemon=True, name="presentmon").start()
+        threading.Thread(target=self._read_err, daemon=True, name="presentmon-err").start()
+
+    def _read_err(self):
+        try:
+            for line in self.proc.stderr:
+                # skip the elevated-privilege warning it prints on every run
+                # (a "warning:" line plus indented continuation lines)
+                if not line.strip() or line[0].isspace() or line.startswith("warning:"):
+                    continue
+                self._err = (self._err + [line.strip()])[-3:]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    @property
+    def exit_info(self):
+        """"exit code N: <last stderr lines>" once PresentMon has exited."""
+        code = self._code if self.proc is None else self.proc.poll()
+        if code is None:
+            return ""
+        return f"exit code {code}" + (f": {' '.join(self._err)}" if self._err else "")
 
     def _read(self):
         reader = CsvReader()
@@ -197,6 +219,7 @@ class PresentMonRun:
         p, self.proc = self.proc, None
         if p is None:
             return
+        self._code = p.poll()
         try:
             p.terminate()
             p.wait(2)

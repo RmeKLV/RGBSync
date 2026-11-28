@@ -103,7 +103,8 @@ def test_alt_tab_pauses_and_resettles():
     drive(run, clock, runner, 1 + SETTLE + 10)               # 10 s measured
     before = run.measured_left
     drive(run, clock, runner, 20, fg="explorer.exe", fps=5)  # away
-    assert run.measured_left == before and run.method == "wgc"
+    assert run.measured_left == before
+    assert run.method is None          # desktop/lock screen not forced to the test method
     assert "paused" in run.status
     drive(run, clock, runner, SETTLE, fps=5)                 # re-settle, ignored
     assert run.measured_left == before
@@ -124,11 +125,27 @@ def test_no_frames_at_all():
     assert run.state == "failed" and "Performance Log Users" in run.message
 
 
-def test_runner_dies_keeps_finished_steps():
+def test_runner_dies_midrun_is_presentmon_failure():
     run, clock, runner = make()
     drive(run, clock, runner, 1 + 3 * (SETTLE + MEASURE) + 2)
     runner.alive = False
+    runner.exit_info = "exit code 1: access denied"
     drive(run, clock, runner, 1)
+    assert run.state == "failed"
+    assert "PresentMon stopped" in run.message and "access denied" in run.message
+
+
+def test_runner_dies_while_waiting_is_presentmon_failure():
+    run, clock, runner = make()
+    runner.alive = False
+    drive(run, clock, runner, 1, fg="explorer.exe")
+    assert run.state == "failed" and "PresentMon stopped" in run.message
+
+
+def test_game_gone_after_steps_keeps_them():
+    run, clock, runner = make()
+    drive(run, clock, runner, 1 + 3 * (SETTLE + MEASURE) + 2)
+    drive(run, clock, runner, gametest.GONE + 1, fg="explorer.exe", fps=0)
     assert run.state == "done"
     assert set(run.results()) == {"wgc", "dxgi", "gdi"}
 

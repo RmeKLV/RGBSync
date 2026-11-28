@@ -60,7 +60,12 @@ class TestRun:
 
     @property
     def method(self):
-        return SCHEDULE[self.step] if self.state == "running" else None
+        """The step's method - only while the game is in front. Away (alt-tab,
+        lock screen) the normal rules apply: an Off step must not keep the
+        desktop dark, nor hide a lock from the engine's pause checks."""
+        if self.state == "running" and self.front:
+            return SCHEDULE[self.step]
+        return None
 
     @property
     def active(self):
@@ -90,7 +95,10 @@ class TestRun:
         self._seen.update(app for app, _, _ in rows if app != self.exe and app != "<unknown>")
         self.front = (fg_exe or "").lower() == self.exe
         if not self.runner.alive:
-            self._finish()
+            # PresentMon records every app and outlives the game: it dying is
+            # its own failure (no rights, crash), never "the game closed"
+            info = getattr(self.runner, "exit_info", "")
+            self._fail("PresentMon stopped" + (f" ({info})" if info else ""))
             return
         if self.state == "waiting":
             if self.front:

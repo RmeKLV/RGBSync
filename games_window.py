@@ -296,6 +296,19 @@ class GamesWindow(tk.Toplevel):
     def _tick(self):
         if not self.winfo_exists():
             return
+        try:
+            self._update()
+        finally:
+            # always reschedule: one failed update must not freeze the window
+            self.after(500, self._tick)
+
+    def _focused(self):
+        try:
+            return self.focus_get() is not None
+        except (KeyError, tk.TclError):
+            return True             # an open dropdown list: treat as focused
+
+    def _update(self):
         eng = self._engine()
         t = getattr(eng, "test", None) if eng else None
         active = bool(t and t.active)
@@ -312,6 +325,5 @@ class GamesWindow(tk.Toplevel):
         can_test = eng is not None and self._pm is not None and not active
         self.btn_test.config(state="normal" if can_test else "disabled")
         self.btn_cancel.config(state="normal" if active else "disabled")
-        if time.time() - self._last_recent > 2.0 and self.focus_get() is None:
+        if time.time() - self._last_recent > 2.0 and not self._focused():
             self._refresh_choices()
-        self.after(500, self._tick)
