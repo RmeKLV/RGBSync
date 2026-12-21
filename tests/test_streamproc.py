@@ -28,6 +28,16 @@ class FakeDev:
         self.dev = None
 
 
+class LevelDev(FakeDev):
+    """Reports its own process's Windows shutdown level."""
+    def set_light(self, on):
+        import ctypes
+        level, flags = ctypes.c_uint(), ctypes.c_uint()
+        ctypes.windll.kernel32.GetProcessShutdownParameters(
+            ctypes.byref(level), ctypes.byref(flags))
+        return level.value
+
+
 class MissingDev:
     def __init__(self):
         raise RuntimeError("BM38 not found")
@@ -63,3 +73,12 @@ def test_write_error_reaches_engine():
 def test_missing_device_raises():
     with pytest.raises(RuntimeError, match="BM38 not found"):
         ProcStreamer(MissingDev, "missing")
+
+
+def test_child_outlives_the_app_at_shutdown():
+    """Windows closes high levels first and the app has the default 0x280."""
+    s = ProcStreamer(LevelDev, "fake")
+    try:
+        assert s.set_light(True) < 0x280
+    finally:
+        s.close()

@@ -19,6 +19,10 @@ import multiprocessing
 import threading
 
 HIGH_PRIORITY_CLASS = 0x80
+# Windows closes processes from high shutdown level to low; the default is
+# 0x280. Below that, the child is still there when the app turns the lights
+# off - it used to be gone already, so the mic's "stay dark" never arrived.
+SHUTDOWN_LEVEL = 0x180
 REPLY_TIMEOUT = 3.0
 
 
@@ -29,6 +33,7 @@ def _child(factory, name, conn):
         k32.GetCurrentProcess.restype = ctypes.c_void_p
         k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         k32.SetPriorityClass(k32.GetCurrentProcess(), HIGH_PRIORITY_CLASS)
+        k32.SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0)
     except Exception:
         pass
     from hidlib import Streamer

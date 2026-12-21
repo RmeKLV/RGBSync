@@ -594,12 +594,23 @@ class Engine:
         with self._ext_lock:
             self._ext.discard(reason)
 
-    def _ext_reason(self):
+    def _take_dark_request(self):
+        """-> (outside reason or "", blackout requested), clearing the request.
+
+        One step under the lock: read separately, a shutdown arriving between
+        the two was marked as handled without anyone having seen it."""
         with self._ext_lock:
+            need, self._need_dark = self._need_dark, False
             for r in ("shutdown", "suspend", "stopped", "display off"):
                 if r in self._ext:
-                    return r
-        return ""
+                    return r, need
+        return "", need
+
+    def _ack_dark(self):
+        """Tell _request_dark we are dark - unless a new request just came in."""
+        with self._ext_lock:
+            if not self._need_dark:
+                self._dark_ack.set()
 
     def keep_dark(self):
         """One keep-alive frame of black for everything we drive.
@@ -988,7 +999,7 @@ class Engine:
                     self.keep_dark()
                 except Exception as e:
                     self.log(f"keep-dark error: {type(e).__name__}: {e}")
-                self._dark_ack.set()
+                self._ack_dark()
                 time.sleep(0.05)
                 continue
             try:
@@ -1217,16 +1228,16 @@ class Engine:
         if now - self._last_session_check >= 1.0:
             self._last_session_check = now
             self._session_reason = self._poll_session()
-        reason = self._ext_reason() or self._session_reason
+        ext, need_dark = self._take_dark_request()
+        reason = ext or self._session_reason
         pause = bool(reason)
         if self.test and self.test.active and gametest.should_cancel(reason):
             self.cancel_test(reason)
 
-        if pause and (not self.paused or self._need_dark):
+        if pause and (not self.paused or need_dark):
             if not self.paused or reason != self.pause_reason:
                 self.log(f"paused ({reason}) - lights off")
             self.paused, self.pause_reason = True, reason
-            self._need_dark = False
             self.cap.pause(True)            # nothing to sample; stop grabbing
             try: self.blackout()
             except Exception: pass
@@ -1239,6 +1250,10 @@ class Engine:
             self.cap.pause(False)
             self._am8_light(True)
             self.log("resumed")
+            if self.missing():
+                # a device dropped while we were dark (the monitor sleeping) is
+                # not back on USB yet: retry in ~2s, not now and then in 20
+                self._last_rescan = time.time() - CFG.get("rescan_sec", 20) + 2
             self._last_mode_refresh = 0.0
             self._refresh_modes()
         return self.paused
