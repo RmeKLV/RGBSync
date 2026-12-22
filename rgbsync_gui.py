@@ -215,6 +215,7 @@ class App:
         # ---- devices + log
         card = self._card(tab_dev, "Devices")
         self.dev_vars, self.dev_labels, self.swatches = {}, {}, {}
+        self._drawn = {}            # key -> colours its swatch shows now
         for key, label, col in DEVICES:
             row = ttk.Frame(card, style="Card.TFrame")
             row.pack(fill="x", pady=2)
@@ -366,12 +367,15 @@ class App:
     CAPTURE_CHOICES = (("auto", "Auto"), ("wgc", "Graphics Capture"),
                        ("dxgi", "Desktop Duplication"), ("gdi", "GDI"))
     CAPTURE_HINTS = {
-        "auto": "Desktop Duplication, falling back to GDI if it can't start.",
-        "wgc":  "Windows Graphics Capture, the method OBS uses. Kept games smooth where "
-                "Desktop Duplication did not. Falls back to Desktop Duplication, then GDI.",
-        "dxgi": "Desktop Duplication. Fast, but a game can lose its direct display path "
-                "while it is attached, which feels like fewer Hz.",
-        "gdi":  "Oldest method: about 12 ms per grab and ~15% of a core. A last resort.",
+        "auto": "Recommended. Desktop Duplication, then Graphics Capture if it can't "
+                "start, then GDI.",
+        "wgc":  "Windows Graphics Capture, the method OBS uses. Each capture can delay "
+                "one game frame by 1-2 ms. Falls back to Desktop Duplication, then GDI.",
+        "dxgi": "Desktop Duplication, the smoothest in full-screen tests. Falls back to "
+                "Graphics Capture, then GDI.",
+        "gdi":  "Makes the whole screen stutter: each grab stops Windows' screen updates "
+                "for about 15 ms, so 240 Hz can look like 60. Limited to 10 a second. "
+                "Last resort.",
     }
 
     def _set_capture(self, log=True):
@@ -531,6 +535,13 @@ class App:
 
     # ------------------------------------------------------------- refresh --
     def _tick(self):
+        if self.root.state() in ("iconic", "withdrawn"):    # nobody is looking,
+            self.root.after(500, self._tick)                # so don't draw
+            return
+        self._refresh()
+        self.root.after(120, self._tick)
+
+    def _refresh(self):
         eng = self.engine
         alive = bool(self.thread and self.thread.is_alive())
         held = bool(eng and eng.running and eng.held)
@@ -563,7 +574,6 @@ class App:
 
         for key, _label, _col in DEVICES:
             cv = self.swatches[key]
-            cv.delete("all")
             lab = self.dev_labels[key]
             if eng:
                 found = eng.found.get(key)
@@ -577,7 +587,13 @@ class App:
             else:
                 lab.config(text="")
             cols = (eng.preview.get(key) if eng else None) or []
-            if cols and running and CFG["enabled"].get(key, True):
+            if not (running and CFG["enabled"].get(key, True)):
+                cols = []
+            if cols == self._drawn.get(key):
+                continue
+            self._drawn[key] = cols
+            cv.delete("all")
+            if cols:
                 n = min(len(cols), 24)
                 step = max(1, len(cols) // n)
                 shown = cols[::step][:n]
@@ -585,7 +601,6 @@ class App:
                 for i, (r, g, b) in enumerate(shown):
                     cv.create_rectangle(i * w, 0, (i + 1) * w, 14,
                                         fill=f"#{r:02x}{g:02x}{b:02x}", outline="")
-        self.root.after(120, self._tick)
 
     def on_close(self):
         """Window X. Hide and hold dark rather than exit, when that is on.

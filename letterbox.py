@@ -4,29 +4,32 @@ This is a heuristic, not a certainty: a night scene with a dark sky above and
 dark ground below looks exactly like letterboxing. Four guards keep it honest:
 
   symmetry  - real bars are equal on both sides; we use min(top, bottom)
-  patience  - a candidate must repeat for `hold` frames before it is applied,
-              so a passing dark frame cannot crop the picture
+  patience  - a candidate must last `hold_sec` before it is applied, so a
+              passing dark scene cannot crop the picture
   cap       - never crop more than `max_frac` per side
   sanity    - if the middle is dark too, it is a dark scene, not a bar; bail out
 
 Worst case when it guesses wrong is a slightly smaller sampling area, which is
 mild. It releases quickly when content fills the frame again.
 """
+import time
 
 
 class Letterbox:
-    def __init__(self, cols, rows, threshold=8, max_frac=0.30, hold=8, release=3,
+    def __init__(self, cols, rows, threshold=8, max_frac=0.30, hold_sec=3.0, release=3,
                  edge_step=24):
         self.cols, self.rows = cols, rows
         self.threshold = threshold      # 0-255 luma; below this a cell counts as black
         self.edge_step = edge_step      # picture must be this much brighter than the bar
         self.max_frac = max_frac
-        self.hold = hold                # frames a candidate must persist to commit
+        self.hold_sec = hold_sec        # seconds a candidate must persist to commit
         self.release = release          # frames before letting a crop go
         self.top = self.bottom = self.left = self.right = 0
         self._cand = (0, 0, 0, 0)
         self._count = 0
+        self._since = 0.0               # when the candidate first appeared
         self.active = False
+        self._seen = None               # (frame, its candidate bars)
 
     # --------------------------------------------------------------- probing --
     def _row_is_dark(self, raw, y):
@@ -83,10 +86,36 @@ class Letterbox:
         return best
 
     # ---------------------------------------------------------------- update --
-    def update(self, raw):
+    def update(self, raw, now=None):
         """Returns (x0, y0, x1, y1) content rect in grid cells."""
         if raw is None:
             return self.rect()
+        if now is None:
+            now = time.monotonic()
+        if self._seen is None or self._seen[0] != raw:
+            self._seen = (raw, self._candidate(raw))
+        cand = self._seen[1]
+        if cand == self._cand:
+            self._count += 1
+        else:
+            self._cand = cand
+            self._count = 1
+            self._since = now
+
+        committed = (self.top, self.bottom, self.left, self.right)
+        if cand != committed:
+            # committing a crop takes patience; letting one go is quicker
+            if cand == (0, 0, 0, 0):
+                ready = self._count >= self.release
+            else:
+                ready = now - self._since >= self.hold_sec
+            if ready:
+                self.top, self.bottom, self.left, self.right = cand
+                self.active = any(cand)
+        return self.rect()
+
+    def _candidate(self, raw):
+        """The bars this one frame seems to have: (top, bottom, left, right)."""
 
         max_v = int(self.rows * self.max_frac)
         max_h = int(self.cols * self.max_frac)
@@ -125,21 +154,7 @@ class Letterbox:
             if y1 - y0 < 2 or x1 - x0 < 2 or self._brightest(raw, y0, y1, x0, x1) <= self.threshold + 8:
                 v = h = 0
 
-        cand = (v, v, h, h)
-        if cand == self._cand:
-            self._count += 1
-        else:
-            self._cand = cand
-            self._count = 1
-
-        committed = (self.top, self.bottom, self.left, self.right)
-        if cand != committed:
-            # committing a crop takes patience; letting one go is quicker
-            need = self.release if cand == (0, 0, 0, 0) else self.hold
-            if self._count >= need:
-                self.top, self.bottom, self.left, self.right = cand
-                self.active = any(cand)
-        return self.rect()
+        return (v, v, h, h)
 
     def rect(self):
         return (self.left, self.top, self.cols - self.right, self.rows - self.bottom)

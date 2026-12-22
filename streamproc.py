@@ -19,6 +19,10 @@ import multiprocessing
 import threading
 
 HIGH_PRIORITY_CLASS = 0x80
+# Windows closes processes from high shutdown level to low; the default is
+# 0x280. Below that, the child is still there when the app turns the lights
+# off - it used to be gone already, so the mic's "stay dark" never arrived.
+SHUTDOWN_LEVEL = 0x180
 REPLY_TIMEOUT = 3.0
 
 
@@ -29,6 +33,7 @@ def _child(factory, name, conn):
         k32.GetCurrentProcess.restype = ctypes.c_void_p
         k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         k32.SetPriorityClass(k32.GetCurrentProcess(), HIGH_PRIORITY_CLASS)
+        k32.SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0)
     except Exception:
         pass
     from hidlib import Streamer
@@ -38,17 +43,25 @@ def _child(factory, name, conn):
         conn.send(("fail", f"{type(e).__name__}: {e}"))
         return
     conn.send(("ok", None))
+    told = None                             # the write error the parent knows of
     try:
         while True:
             try:
+                # unasked, because a still screen sends us nothing for minutes;
+                # often while failing, so a recovery is known at once
+                if s.error != told:
+                    told = s.error
+                    conn.send(("err", told))
+                if not conn.poll(0.25 if told is None else 0.02):
+                    continue
                 cmd, arg = conn.recv()
             except (EOFError, OSError):
                 break                                   # parent gone
             if cmd == "colors":
                 try:
                     s.set_colors(arg)
-                except Exception as e:                  # a stream write failed
-                    conn.send(("err", f"{type(e).__name__}: {e}"))
+                except Exception:
+                    pass                                # s.error, reported above
                 continue
             if cmd == "close":
                 break
@@ -84,7 +97,8 @@ class ProcStreamer:
         self._proc.start()
         child.close()
         self._lock = threading.Lock()
-        self._error = None
+        self._error = None          # why the child's writes are failing, or None
+        self._sent = None           # the colours the child is streaming now
         try:
             if not self._conn.poll(10.0):
                 raise RuntimeError("stream process did not start")
@@ -97,7 +111,7 @@ class ProcStreamer:
             raise RuntimeError(msg)
 
     def _drain(self):
-        """Read whatever the child sent unasked; keep the last stream error."""
+        """Read whatever the child sent unasked; keep up with its error state."""
         while self._conn.poll():
             kind, msg = self._conn.recv()
             if kind == "err":
@@ -125,15 +139,18 @@ class ProcStreamer:
     def set_colors(self, colors, force=False):
         with self._lock:
             self._drain()
-            err, self._error = self._error, None
-            if err is not None:
-                raise IOError(err)
             if not self._proc.is_alive():
                 raise IOError("stream process died")
-            self._conn.send(("colors", [tuple(c) for c in colors]))
+            colors = [tuple(c) for c in colors]
+            if colors != self._sent:        # the child repeats them by itself
+                self._conn.send(("colors", colors))
+                self._sent = colors
+            if self._error is not None:
+                raise IOError(self._error)
         return 0
 
     def fill(self, r, g, b):
+        self._sent = None
         return self._ask("fill", (r, g, b))
 
     def set_light(self, on):

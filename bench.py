@@ -1,25 +1,24 @@
 """Measure what RGB Sync costs the rest of the PC.
 
-    python bench.py                 capture cost at several rates + system latency
+    python bench.py                 every capture method against no capture
     python bench.py --engine        ... and the full engine driving your devices
     python bench.py --seconds 20    longer phases, steadier numbers
 
-The DXGI phases show the new capture path; on a static desktop it reuses the
-last frame for free, so move a window around or play a video during them to
-see its cost under load.
-
 Close the GUI first (two copies would fight over the devices) and leave the
-desktop alone while it runs. Every phase reports:
+desktop alone while it runs. A small window in the corner keeps the screen
+changing. Every phase reports:
 
+  screen Hz   how often Windows updated the screen, and the share of updates
+              that came late. This is "my 240 Hz looks like 60": below the
+              monitor's refresh rate means the whole desktop is stuttering.
   app cpu     CPU the app used, as % of ONE core (all its threads together)
-  grab ms     how long one screen capture takes; mean and 95th percentile
+  grab ms     work per screen capture, not counting the wait for a new frame
   latency     how late a normal-priority thread in ANOTHER process wakes from
-              a 1 ms sleep, mean / 99th percentile / worst. This stands in for
-              a game's threads: if the app makes them wait, it shows up here.
+              a 1 ms sleep, mean / 99th percentile / worst: a stand-in for a
+              game's threads.
 
-The "idle" phase is the baseline with nothing running. Compare each phase to
-it. The game-side check - FPS and frametimes with the app on and off - is in
-the README under "Performance".
+The first phase is the baseline with nothing running. For the effect inside one
+of your games use Games... > Test methods in the app.
 
 Results are also written to logs/bench-<time>.txt.
 """
@@ -28,8 +27,8 @@ import os, sys, time, threading, subprocess, statistics, argparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-# Runs in its own interpreter so it never queues behind our GIL - it measures
-# the OS scheduler, the way a game thread would experience it.
+# Both run in their own interpreter so they never queue behind our GIL.
+# PROBE measures the OS scheduler, the way a game thread would experience it.
 PROBE = r"""
 import time, sys
 end = time.perf_counter() + float(sys.argv[1])
@@ -43,17 +42,56 @@ n = len(late)
 print(f"{sum(late)/n:.3f} {late[int(n*0.99)]:.3f} {late[-1]:.3f} {n}")
 """
 
+# SCREEN times Windows' compositor: DwmFlush returns once per screen update.
+# Its little window keeps something changing, so there is something to update.
+SCREEN = r"""
+import ctypes, sys, threading, time, tkinter as tk
+secs = float(sys.argv[1])
+dwm = ctypes.WinDLL("dwmapi")
+gaps = []
+def watch():
+    dwm.DwmFlush()
+    t = time.perf_counter()
+    end = t + secs
+    while t < end:
+        dwm.DwmFlush()
+        now = time.perf_counter()
+        gaps.append(now - t)
+        t = now
+root = tk.Tk()
+root.overrideredirect(True)
+root.attributes("-topmost", True)
+root.geometry(f"160x90+{root.winfo_screenwidth() - 180}+{root.winfo_screenheight() - 160}")
+bar = tk.Frame(root, bg="#5b8cff")
+root.configure(bg="#16181d")
+th = threading.Thread(target=watch, daemon=True)
+def move(i=0):
+    if not th.is_alive() and i:
+        root.destroy()
+        return
+    bar.place(x=i % 140, y=0, width=20, height=90)
+    root.after(4, move, i + 1)
+th.start()
+move()
+root.mainloop()
+gaps.sort()
+usual = gaps[len(gaps) // 2]
+print(f"{len(gaps) / sum(gaps):.1f} {100 * sum(g > 1.5 * usual for g in gaps) / len(gaps):.2f}")
+"""
+
 
 def probe(seconds):
-    """Start the latency probe in a child process; returns a 'collect' fn."""
-    p = subprocess.Popen([sys.executable, "-c", PROBE, str(seconds)],
-                         stdout=subprocess.PIPE, text=True,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    """Start both probes in child processes; returns a 'collect' fn giving
+    ((mean, p99, worst) latency, (screen updates a second, % late))."""
+    ps = [subprocess.Popen([sys.executable, "-c", code, str(seconds)],
+                           stdout=subprocess.PIPE, text=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+          for code in (PROBE, SCREEN)]
 
     def collect():
-        out, _ = p.communicate(timeout=seconds + 15)
-        mean, p99, worst, n = out.split()
-        return float(mean), float(p99), float(worst)
+        lat, scr = ([float(v) for v in p.communicate(timeout=seconds + 15)[0].split()]
+                    for p in ps)
+        return tuple(lat[:3]), tuple(scr)
     return collect
 
 
@@ -67,19 +105,14 @@ def phase_idle(seconds):
     c0, t0 = time.process_time(), time.perf_counter()
     time.sleep(seconds)
     cpu = 100 * (time.process_time() - c0) / (time.perf_counter() - t0)
-    return {"cpu": cpu, "grab": None, "lat": collect()}
+    return {"cpu": cpu, "grab": None, "probes": collect()}
 
 
-def phase_capture(seconds, fps, stretch_name="halftone"):
+def phase_capture(seconds, fps, method):
     """The capture loop alone, as CaptureThread runs it, plus sampling."""
     import screen
     cols, rows = 48, 27
-    if stretch_name == "dxgi":
-        from dxgi_capture import DXGIGrabber
-        g = DXGIGrabber(cols, rows)
-    else:
-        stretch = screen.HALFTONE if stretch_name == "halftone" else screen.COLORONCOLOR
-        g = screen.ScreenGrabber(cols, rows, stretch=stretch)
+    g = screen.OPENERS[method](cols, rows, fps)
     sampler = screen.Sampler(cols, rows, "vivid", 4.0)
     grabs = []
     collect = probe(seconds)
@@ -89,7 +122,7 @@ def phase_capture(seconds, fps, stretch_name="halftone"):
         while time.perf_counter() < end:
             t = time.perf_counter()
             raw = g.grab()
-            grabs.append((time.perf_counter() - t) * 1000)
+            grabs.append((time.perf_counter() - t - getattr(g, "waited", 0.0)) * 1000)
             sampler.prepare(raw)
             for i in range(48):                      # roughly one frame's regions
                 sampler.region(raw, i, 20, i + 1, 27)
@@ -98,7 +131,7 @@ def phase_capture(seconds, fps, stretch_name="halftone"):
         g.close()
     cpu = 100 * (time.process_time() - c0) / (time.perf_counter() - t0)
     return {"cpu": cpu, "grab": (statistics.mean(grabs), pct(grabs, 0.95)),
-            "lat": collect(), "rate": len(grabs) / seconds}
+            "probes": collect(), "rate": len(grabs) / seconds}
 
 
 def phase_engine(seconds):
@@ -122,7 +155,7 @@ def phase_engine(seconds):
     th.join(3)
     eng.close()
     return {"cpu": cpu, "grab": (statistics.mean(grabs), pct(grabs, 0.95)) if grabs else None,
-            "lat": collect(), "rate": fps, "backend": eng.cap.backend,
+            "probes": collect(), "rate": fps, "backend": eng.cap.backend,
             "devices": [k for k, v in eng.found.items() if v]}
 
 
@@ -134,31 +167,35 @@ def main():
     a = ap.parse_args()
     s = a.seconds
 
-    plan = [("idle (baseline)", lambda: phase_idle(s)),
-            ("capture 30/s  (new default)", lambda: phase_capture(s, 30)),
-            ("capture 60/s", lambda: phase_capture(s, 60)),
-            ("capture 120/s (old, always on)", lambda: phase_capture(s, 120)),
-            ("capture 30/s  fast filter", lambda: phase_capture(s, 30, "fast")),
-            ("capture 30/s  DXGI (new)", lambda: phase_capture(s, 30, "dxgi")),
-            ("capture 60/s  DXGI (new)", lambda: phase_capture(s, 60, "dxgi"))]
+    from screen import GDI_MAX_FPS
+    plan = [("no capture (baseline)", lambda: phase_idle(s)),
+            ("Desktop Duplication 30/s", lambda: phase_capture(s, 30, "dxgi")),
+            ("Desktop Duplication 60/s", lambda: phase_capture(s, 60, "dxgi")),
+            ("Graphics Capture 30/s", lambda: phase_capture(s, 30, "wgc")),
+            (f"GDI {GDI_MAX_FPS}/s (the app's limit)", lambda: phase_capture(s, GDI_MAX_FPS, "gdi")),
+            ("GDI 30/s (old versions)", lambda: phase_capture(s, 30, "gdi"))]
     if a.engine:
         plan.append(("full engine, your config", lambda: phase_engine(s)))
 
     out = [f"RGB Sync benchmark  {time.strftime('%Y-%m-%d %H:%M:%S')}  "
            f"{s:.0f}s per phase", ""]
-    head = f"{'phase':32} {'rate':>6} {'app cpu':>8} {'grab ms':>13} {'latency ms':>22}"
-    out += [head, f"{'':32} {'/s':>6} {'% core':>8} {'mean/p95':>13} {'mean/p99/worst':>22}"]
+    head = (f"{'phase':28} {'rate':>5} {'screen Hz':>10} {'late':>6} {'app cpu':>8} "
+            f"{'grab ms':>11} {'latency ms':>16}")
+    out += [head, f"{'':28} {'/s':>5} {'':>10} {'':>6} {'% core':>8} {'mean/p95':>11} "
+                  f"{'mean/p99/worst':>16}"]
     print("\n".join(out), flush=True)
     for name, fn in plan:
         try:
             r = fn()
         except Exception as e:
-            line = f"{name:32} failed: {type(e).__name__}: {e}"
+            line = f"{name:28} failed: {type(e).__name__}: {e}"
         else:
             rate = f"{r['rate']:.0f}" if r.get("rate") else "-"
             grab = f"{r['grab'][0]:.1f}/{r['grab'][1]:.1f}" if r["grab"] else "-"
-            lat = "{:.2f}/{:.2f}/{:.1f}".format(*r["lat"])
-            line = f"{name:32} {rate:>6} {r['cpu']:7.1f}% {grab:>13} {lat:>22}"
+            lat, (hz, late) = r["probes"]
+            lat = "{:.2f}/{:.2f}/{:.1f}".format(*lat)
+            line = (f"{name:28} {rate:>5} {hz:10.1f} {late:5.1f}% {r['cpu']:7.1f}% "
+                    f"{grab:>11} {lat:>16}")
             if r.get("devices") is not None:
                 line += (f"   capture: {r['backend']}   devices: "
                          + (", ".join(r["devices"]) or "none"))

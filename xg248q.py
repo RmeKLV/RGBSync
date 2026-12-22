@@ -44,7 +44,7 @@ class XG248Q:
         now = time.time()
         if force or (now - self._last_full) > self.REFRESH_SEC:
             changed = regs
-            self._last_full = now
+            self._last_full = 0.0       # stays due until every write succeeds
         else:
             changed = {k: v for k, v in regs.items() if self._held.get(k) != v}
 
@@ -57,6 +57,8 @@ class XG248Q:
         for reg, val in changed.items():
             self._cmd(reg, val)
         self._held.update(changed)
+        if len(changed) == len(regs):
+            self._last_full = now
         return len(changed)
 
     def fill(self, r, g, b):
