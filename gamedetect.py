@@ -1,10 +1,8 @@
 """Is a game in front? Used to release the screen capture while one is.
 
-Desktop Duplication (dxgi_capture.py) makes Windows keep the desktop
-compositor in the loop for the monitor it is attached to. A game then can't
-take the direct, low-latency path to the display, and it feels like fewer Hz
-even though the fps counter looks fine. The only fix is not to be attached
-while the game runs.
+Any capture costs a game something, how much depends on the game and the
+method. Off, or not being attached at all, is the only setting that costs
+nothing.
 
 Two signals:
   * SHQueryUserNotificationState says a Direct3D app owns the screen
@@ -64,16 +62,6 @@ def foreground_exe():
         return buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
     finally:
         kernel32.CloseHandle(h)
-
-
-def game_active(processes=()):
-    """True when a game appears to own the screen. `processes`: exe names."""
-    if d3d_fullscreen():
-        return True
-    if processes:
-        names = {p.lower() for p in processes}
-        return foreground_exe() in names
-    return False
 
 
 if __name__ == "__main__":

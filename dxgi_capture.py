@@ -9,8 +9,7 @@ Desktop Duplication hands us the desktop as a GPU texture. We copy it into a
 texture with a mip chain, let the GPU build the mips (each level a 2x2 box
 average of the one above), and read back only the small level that covers the
 sampling grid - a few KB instead of the whole screen. When nothing on screen
-has changed, AcquireNextFrame times out and the previous frame is reused at
-no cost at all.
+has changed, AcquireNextFrame times out and the previous frame is reused.
 
 Plain ctypes COM, no dependencies. Vtable slots below were counted from the
 Windows SDK interface definitions (via Wine's dxgi.idl / dxgi1_2.idl /
@@ -20,8 +19,10 @@ instead of raising, so do not edit them without recounting.
 Output is identical in shape to ScreenGrabber.grab(): cols*rows*4 bytes, BGRA,
 top-down - so Sampler, Letterbox and everything downstream are unchanged.
 """
-import ctypes, uuid, struct
+import ctypes, time, uuid, struct
+from array import array
 from ctypes import c_void_p, POINTER, byref
+from operator import itemgetter
 
 # a game switching display mode (CS2 at 1440x1080, say): the capture thread
 # rebuilds the grabber for the new size instead of counting it as a failure
@@ -38,10 +39,9 @@ d3d11 = ctypes.WinDLL("d3d11")
 # ---------------------------------------------------------------- constants --
 DXGI_FORMAT_B8G8R8A8_UNORM = 87
 DXGI_FORMAT_R16G16B16A16_FLOAT = 10
-# Bytes per texel for the desktop formats we accept. DuplicateOutput is meant
-# to hand back BGRA8, but with Windows 11 Auto Color Management (or HDR) on,
-# DWM composes in FP16 scRGB and frames can arrive as R16G16B16A16_FLOAT -
-# seen on the XG248Q, intermittently. We follow whatever arrives.
+# Bytes per texel for the desktop formats we accept. With Windows 11 Auto Color
+# Management (or HDR) on, DWM composes in FP16 scRGB, linear light. We ask for
+# the desktop's own format and follow whatever arrives - see _duplicate().
 _BPP = {DXGI_FORMAT_B8G8R8A8_UNORM: 4, DXGI_FORMAT_R16G16B16A16_FLOAT: 8}
 
 # scRGB linear value that is SDR white. 1.0 on an SDR display under Auto Color
@@ -49,10 +49,21 @@ _BPP = {DXGI_FORMAT_B8G8R8A8_UNORM: 4, DXGI_FORMAT_R16G16B16A16_FLOAT: 8}
 # brightness" level, which can be 2-3x this, and bright areas would clip.
 SDR_WHITE = 1.0
 
-_LUT_N = 4096
-_TO_SRGB = bytes(
-    int(255.0 * (v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055) + 0.5)
-    for v in (i / (_LUT_N - 1) for i in range(_LUT_N)))
+
+def _half_to_srgb_table():
+    """sRGB byte for each of the 65536 half-float bit patterns (scRGB linear,
+    so 1.0 is SDR white). Negative and NaN are black, above white is white."""
+    n = 0x3C00                                  # bit pattern of 1.0
+    out = bytearray(65536)
+    for i, v in enumerate(struct.unpack(f"<{n}e", struct.pack(f"<{n}H", *range(n)))):
+        v = min(1.0, v / SDR_WHITE)
+        out[i] = int(255.0 * (v * 12.92 if v <= 0.0031308
+                              else 1.055 * v ** (1 / 2.4) - 0.055) + 0.5)
+    out[n:0x7C01] = b"\xff" * (0x7C01 - n)       # 1.0 .. +infinity
+    return bytes(out)
+
+
+_HALF_TO_SRGB = None        # built when the first FP16 frame arrives (~5 ms)
 D3D11_SDK_VERSION = 7
 D3D_DRIVER_TYPE_UNKNOWN = 0
 D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20
@@ -62,6 +73,8 @@ D3D11_CPU_ACCESS_READ = 0x20000
 D3D11_RESOURCE_MISC_GENERATE_MIPS = 0x1
 D3D11_MAP_READ = 1
 DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_MODE_ROTATION_IDENTITY = 0, 1
+
+FIRST_FRAME_MS = 200        # how long the very first grab waits for an image
 
 DXGI_ERROR_NOT_FOUND = 0x887A0002
 DXGI_ERROR_ACCESS_LOST = 0x887A0026
@@ -73,6 +86,7 @@ _FACTORY1_ENUMADAPTERS1 = 12
 _ADAPTER_ENUMOUTPUTS = 7
 _OUTPUT_GETDESC = 7
 _OUTPUT1_DUPLICATEOUTPUT = 22
+_OUTPUT5_DUPLICATEOUTPUT1 = 26
 _DUPL_ACQUIRENEXTFRAME = 8
 _DUPL_RELEASEFRAME = 14
 _DEVICE_CREATETEXTURE2D = 5
@@ -94,6 +108,7 @@ class GUID(ctypes.Structure):
 
 IID_IDXGIFactory1 = GUID.of("770aae78-f26f-4dba-a829-253c83d1b387")
 IID_IDXGIOutput1 = GUID.of("00cddea8-939b-4b83-a340-a685226666cc")
+IID_IDXGIOutput5 = GUID.of("80a07424-ab52-42eb-833c-0c42fd282d98")
 IID_ID3D11Texture2D = GUID.of("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
 
 
@@ -174,6 +189,32 @@ def _qi(obj, iid):
     return out.value
 
 
+def _refresh_wait_ms():
+    """One refresh of the primary display plus a little: a released frame comes
+    back updated at the next refresh. 6 ms at 240 Hz, 19 ms at 60 Hz."""
+    try:
+        user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        user32.GetDC.restype = c_void_p
+        user32.ReleaseDC.argtypes = [c_void_p, c_void_p]
+        gdi32.GetDeviceCaps.argtypes = [c_void_p, ctypes.c_int]
+        dc = user32.GetDC(None)
+        hz = gdi32.GetDeviceCaps(dc, 116)       # VREFRESH; 0 or 1 = "default"
+        user32.ReleaseDC(None, dc)
+    except Exception:
+        hz = 0
+    return min(20, int(1000 / (hz if hz > 1 else 60)) + 2)
+
+
+def _pick_bgra(rows, xs):
+    """Pixels `xs` of each BGRA row, joined. A pixel is one 32-bit integer
+    here, which is several times cheaper than slicing out 4 bytes at a time."""
+    out = array("I")
+    for row in rows:
+        px = memoryview(row).cast("I")
+        out.extend([px[x] for x in xs])
+    return out.tobytes()
+
+
 class DXGIGrabber:
     """Same interface as screen.ScreenGrabber: grab() -> BGRA bytes, close()."""
 
@@ -185,6 +226,9 @@ class DXGIGrabber:
         self.device = self.context = self.dup = None
         self.mip_tex = self.srv = self.staging = None
         self._last = None
+        self._held = False          # we own the acquired frame - see grab()
+        self.waited = 0.0           # s of the last grab spent waiting for a frame
+        self.wait_ms = _refresh_wait_ms()
         try:
             self._open_output()
             self._open_device()
@@ -226,7 +270,7 @@ class DXGIGrabber:
                     if desc.Rotation not in (DXGI_MODE_ROTATION_UNSPECIFIED,
                                              DXGI_MODE_ROTATION_IDENTITY):
                         _release(out.value); _release(ad.value)
-                        raise OSError("primary display is rotated - using GDI capture")
+                        raise OSError("primary display is rotated")
                     try:
                         self.output1 = _qi(out.value, IID_IDXGIOutput1)
                     finally:
@@ -250,7 +294,30 @@ class DXGIGrabber:
         self.device, self.context = dev.value, ctx.value
 
     def _duplicate(self):
+        """Start duplicating, in the desktop's own pixel format.
+
+        The original DuplicateOutput always answers in BGRA8. With Auto Color
+        Management on, Windows fills that with linear light values without
+        converting them: mid grey 128 arrives as 55 and dark grey 24 as 2, and
+        nothing in the frame says so. DuplicateOutput1 (Windows 10 1703+) hands
+        over the FP16 original instead, which we can convert correctly.
+        """
         d = c_void_p()
+        try:
+            out5 = _qi(self.output1, IID_IDXGIOutput5)
+        except OSError:
+            out5 = None
+        if out5:
+            formats = (c_uint * 2)(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM)
+            try:
+                hr = _call(out5, _OUTPUT5_DUPLICATEOUTPUT1, c_long, (c_void_p, self.device),
+                           (c_uint, 0), (c_uint, len(formats)), (POINTER(c_uint), formats),
+                           (POINTER(c_void_p), byref(d)))
+            finally:
+                _release(out5)
+            if hr >= 0:
+                self.dup = d.value
+                return
         _hr(_call(self.output1, _OUTPUT1_DUPLICATEOUTPUT, c_long,
                   (c_void_p, self.device), (POINTER(c_void_p), byref(d))),
             "DuplicateOutput")
@@ -307,6 +374,17 @@ class DXGIGrabber:
 
     # ------------------------------------------------------------- frame --
     def grab(self):
+        """The newest desktop frame, or the last one if nothing changed.
+
+        The acquired frame is held until just before the next acquire. While
+        nobody holds it, Windows copies every desktop update into the shared
+        surface - 240 a second on a 240 Hz screen, for the 30 we look at.
+        Held, it only notes what changed and copies once, on release. That
+        copy lands with the next screen refresh, hence the short wait here
+        (the thread sleeps through it; `waited` keeps it out of the cost).
+        """
+        self.waited = 0.0
+        self._release_held()
         if self.dup is None:
             try:
                 self._duplicate()
@@ -315,41 +393,76 @@ class DXGIGrabber:
                 # progress - keep showing the last frame and try again later
                 return self._last or bytes(self.cols * self.rows * 4)
 
+        limit = self.wait_ms if self._last is not None else FIRST_FRAME_MS
+        t0 = time.perf_counter()
+        left = limit
+        while True:
+            code, changed, res = self._acquire(int(left))
+            self.waited = time.perf_counter() - t0
+            if code == DXGI_ERROR_WAIT_TIMEOUT:
+                # nothing new on screen: the last frame is still the right answer
+                if self._last is None:
+                    # ...unless there has never been one. Duplication only
+                    # reports changes, so a desktop that is perfectly still at
+                    # startup yields no frame at all and the lights would sit
+                    # black until something moved. One GDI grab fills the gap.
+                    self._last = self._gdi_prime()
+                return self._last or bytes(self.cols * self.rows * 4)
+            if code == DXGI_ERROR_ACCESS_LOST:
+                self._drop_dup()
+                return self._last or bytes(self.cols * self.rows * 4)
+            _hr(ctypes.c_int32(code).value, "AcquireNextFrame")
+            self._held = True
+            if changed:
+                return self._take(res)
+            # Only the mouse moved. Ask again in the time left, or a moving
+            # mouse would keep answering first and the lights would lag.
+            self._release_held()
+            left = limit - self.waited * 1000
+            if left < 1:
+                return self._last
+
+    def _acquire(self, timeout):
+        """-> (HRESULT as unsigned, desktop image changed, resource or None)."""
         info = DXGI_OUTDUPL_FRAME_INFO()
         res = c_void_p()
-        timeout = 0 if self._last is not None else 200
         hr = _call(self.dup, _DUPL_ACQUIRENEXTFRAME, c_long, (c_uint, timeout),
                    (POINTER(DXGI_OUTDUPL_FRAME_INFO), byref(info)),
                    (POINTER(c_void_p), byref(res)))
-        code = hr & 0xFFFFFFFF
-        if code == DXGI_ERROR_WAIT_TIMEOUT:
-            # nothing new on screen: the last frame is still the right answer
-            if self._last is None:
-                # ...unless there has never been one. Duplication only reports
-                # changes, so a desktop that is perfectly still at startup
-                # yields no frame at all and the lights would sit black until
-                # something moved. One GDI grab fills the gap.
-                self._last = self._gdi_prime()
-            return self._last or bytes(self.cols * self.rows * 4)
-        if code == DXGI_ERROR_ACCESS_LOST:
-            _release(self.dup)
-            self.dup = None
-            return self._last or bytes(self.cols * self.rows * 4)
-        _hr(hr, "AcquireNextFrame")
+        if hr < 0:
+            return hr & 0xFFFFFFFF, False, None
+        if info.LastPresentTime == 0 and self._last is not None:
+            _release(res.value)
+            return 0, False, None
+        return 0, True, res.value
 
+    def _take(self, res):
+        """Shrink the acquired desktop image and read it back."""
         try:
-            if info.LastPresentTime == 0 and self._last is not None:
-                return self._last                # only the mouse moved
-            tex = _qi(res.value, IID_ID3D11Texture2D)
+            tex = _qi(res, IID_ID3D11Texture2D)
             try:
                 self._copy_in(tex)
             finally:
                 _release(tex)
         finally:
-            _release(res.value)
-            _call(self.dup, _DUPL_RELEASEFRAME, c_long)
-
+            _release(res)
         return self._readback()
+
+    def _release_held(self):
+        """Give the frame back. An error here (access lost) is reported by the
+        next AcquireNextFrame too, and handled there."""
+        if self._held:
+            self._held = False
+            if self.dup:
+                _call(self.dup, _DUPL_RELEASEFRAME, c_long)
+
+    def _drop_dup(self):
+        self._held = False
+        _release(self.dup)
+        self.dup = None
+
+    def set_fps(self, fps):
+        """How often grab() is called. Nothing to tell Desktop Duplication."""
 
     def _copy_in(self, tex):
         """Copy a desktop texture into the mip chain (rebuilding it if the
@@ -392,7 +505,7 @@ class DXGIGrabber:
             _call(self.context, _CTX_UNMAP, None, (c_void_p, self.staging), (c_uint, 0))
         xs = self._xs
         if self.fmt == DXGI_FORMAT_B8G8R8A8_UNORM:
-            self._last = b"".join(row[x * 4:x * 4 + 4] for row in rows for x in xs)
+            self._last = _pick_bgra(rows, xs)
         else:
             self._last = self._fp16_to_bgra(rows, xs)
         return self._last
@@ -414,15 +527,12 @@ class DXGIGrabber:
 
         The mips were averaged in linear light, which is what this format is.
         """
-        lut, top, k = _TO_SRGB, _LUT_N - 1, (_LUT_N - 1) / SDR_WHITE
-        out = bytearray()
-        for row in rows:
-            for x in xs:
-                r, g, b, _a = struct.unpack_from("<4e", row, x * 8)
-                out += bytes((lut[min(top, max(0, int(b * k + 0.5)))],
-                              lut[min(top, max(0, int(g * k + 0.5)))],
-                              lut[min(top, max(0, int(r * k + 0.5)))], 255))
-        return bytes(out)
+        global _HALF_TO_SRGB
+        if _HALF_TO_SRGB is None:
+            _HALF_TO_SRGB = _half_to_srgb_table()
+        to_srgb = _HALF_TO_SRGB.__getitem__
+        pick = itemgetter(*[x * 4 + ch for x in xs for ch in (2, 1, 0, 3)])
+        return b"".join(bytes(map(to_srgb, pick(memoryview(row).cast("H")))) for row in rows)
 
     def _free_textures(self):
         for name in ("staging", "srv", "mip_tex"):
@@ -433,6 +543,10 @@ class DXGIGrabber:
         self.fmt = None
 
     def close(self):
+        try:
+            self._release_held()
+        except Exception:
+            pass
         for name in ("dup", "staging", "srv", "mip_tex", "context", "device",
                      "output1", "adapter", "factory"):
             obj = getattr(self, name, None)

@@ -267,18 +267,23 @@ def run_checks():
     except Exception as e:
         checks.append(Check("Direct-HID devices", FAIL, f"hidapi unusable: {e}"))
 
-    # 8. Screen capture - DXGI is what the engine uses; GDI is its fallback
+    # 8. Screen capture - the method the engine would get, best first
     try:
-        from dxgi_capture import DXGIGrabber
-        g = DXGIGrabber(8, 8)
-        sw, sh = g.sw, g.sh
+        from screen import make_grabber
+        g, note = make_grabber(8, 8)
+        name, size = g.backend, f"{g.sw}x{g.sh}"
         g.close()
-        checks.append(Check("Screen capture", OK,
-                            f"{sw}x{sh} via DXGI desktop duplication (GPU, fast path)"))
     except Exception as e:
-        checks.append(Check("Screen capture (DXGI)", WARN,
-                            f"unavailable ({e}) - the slower GDI capture below is used"))
-        checks += _gdi_check()
+        checks.append(Check("Screen capture", FAIL, f"{type(e).__name__}: {e}"))
+    else:
+        if name == "dxgi":
+            checks.append(Check("Screen capture", OK, f"{size} via Desktop Duplication"))
+        elif name == "wgc":
+            checks.append(Check("Screen capture", OK, f"{size} via Graphics Capture ({note})"))
+        else:
+            checks.append(Check("Screen capture", WARN,
+                                f"only GDI works, which makes the screen stutter ({note})"))
+            checks += _gdi_check()
     for image, label, why in CONFLICTS:
         hits = matching(tasks, image)
         if hits:

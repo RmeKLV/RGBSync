@@ -1,10 +1,11 @@
 """Screen capture via Windows Graphics Capture (the API OBS and the Windows
 snipping tools use), downscaled on the GPU exactly like dxgi_capture.py.
 
-Why it exists: Desktop Duplication (dxgi_capture.py) can cost a game its
-direct display path. WGC is the newer capture pipeline and does not ask DWM to
-hand a duplicated output to us the same way. Whether it is lighter for a given
-game is measured, not assumed - see the README ("capture": "wgc").
+Why it exists: a second GPU method for when Desktop Duplication can't start or
+keeps failing, so the app need not drop to GDI. In most test runs it delayed
+10-50 game frames a second by 1-2 ms, which Desktop Duplication did not.
+Windows captures 60 a second unless told otherwise, so set_fps() asks for only
+as many as we use.
 
 Everything after "a desktop texture arrived" is inherited from DXGIGrabber
 (copy into a mip chain, GPU builds the mips, read back a few KB), so Sampler,
@@ -43,6 +44,7 @@ IID_IGraphicsCaptureItem = GUID.of("79c3f95b-31f7-4ec2-a464-632ef5d30760")
 IID_FramePoolStatics2 = GUID.of("589b103f-6bbc-5df5-a991-02e28b3b66d5")
 IID_IGraphicsCaptureSession2 = GUID.of("2c39ae40-7d2e-5044-804e-8b6799d4cf9e")
 IID_IGraphicsCaptureSession3 = GUID.of("f2cdd966-22ae-5ea1-9596-3a289344c3be")
+IID_IGraphicsCaptureSession5 = GUID.of("67c0ea62-1f85-5061-925a-239be0ac09cb")
 IID_IClosable = GUID.of("30d5a829-7fa4-4026-83bb-d75bae4ea99e")
 IID_DxgiInterfaceAccess = GUID.of("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")
 
@@ -59,6 +61,7 @@ _POOLSTATICS2_CREATEFREETHREADED = 6
 _POOL_TRYGETNEXTFRAME, _POOL_CREATESESSION = 7, 10
 _SESSION_STARTCAPTURE = 6
 _SESSION2_PUT_CURSOR, _SESSION3_PUT_BORDER = 7, 7
+_SESSION5_PUT_MINUPDATEINTERVAL = 7
 _FRAME_GET_SURFACE, _FRAME_GET_CONTENTSIZE = 6, 8
 _CLOSABLE_CLOSE = 6
 _DXGIACCESS_GETINTERFACE = 3
@@ -87,7 +90,8 @@ class WGCGrabber(DXGIGrabber):
 
     backend = "wgc"
 
-    def __init__(self, cols=48, rows=27):
+    def __init__(self, cols=48, rows=27, fps=30):
+        self.fps = fps
         self.item = self.pool = self.session = self.d3ddev = None
         super().__init__(cols, rows)
 
@@ -141,7 +145,23 @@ class WGCGrabber(DXGIGrabber):
                 _call(q, slot, c_long, (c_long, 0))
             finally:
                 _release(q)
+        self.set_fps(self.fps)
         _hr(_call(self.session, _SESSION_STARTCAPTURE, c_long), "StartCapture")
+
+    def set_fps(self, fps):
+        """Capture no more often than we grab. Windows 11 24H2 and later; older
+        versions keep their own rate. A little faster than the grab rate, so
+        the two running out of step doesn't leave a grab without a new frame."""
+        self.fps = fps
+        try:
+            q = _qi(self.session, IID_IGraphicsCaptureSession5)
+        except OSError:
+            return
+        try:
+            ticks = int(0.8 / max(1, fps) * 10_000_000)     # TimeSpan: 100 ns
+            _call(q, _SESSION5_PUT_MINUPDATEINTERVAL, c_long, (ctypes.c_int64, ticks))
+        finally:
+            _release(q)
 
     # ------------------------------------------------------------- frame --
     def _next_frame(self):
