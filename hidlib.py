@@ -169,8 +169,10 @@ class Streamer:
     devices to drop back to their own effect.
 
     Drop-in for the device: set_colors / fill / close, everything else passes
-    through. A write error is re-raised from the next set_colors call so the
-    engine's fault counting still sees it.
+    through. While writes are failing every set_colors call raises, so the
+    engine's count of failures in a row sees an unplugged device; one good
+    write ends it. A single failed write is not reported, the next frame is
+    only 33-50 ms away.
     """
 
     THREAD_PRIORITY_TIME_CRITICAL = 15
@@ -180,7 +182,7 @@ class Streamer:
         self.dev = dev
         self._lock = threading.Lock()       # one writer on the handle at a time
         self._colors = None
-        self._error = None
+        self.error = None                   # why writes are failing, or None
         self._halt = threading.Event()
         self.period = 1.0 / max(1, dev.MAX_FPS)
         self.late = 0                       # sends that missed their deadline by a full period
@@ -193,10 +195,9 @@ class Streamer:
         return getattr(self.dev, name)
 
     def set_colors(self, colors, force=False):
-        err, self._error = self._error, None
-        if err is not None:
-            raise err
         self._colors = list(colors)
+        if self.error is not None:
+            raise IOError(self.error)
         return 0
 
     def fill(self, r, g, b):
@@ -223,6 +224,7 @@ class Streamer:
             pass
         nxt = time.perf_counter()
         sent = None
+        fails = 0
         while not self._halt.is_set():
             colors = self._colors
             if colors is not None:
@@ -234,8 +236,11 @@ class Streamer:
                     with self._lock:
                         if self.dev.dev:
                             self.dev.set_colors(colors, force=True)
+                    fails, self.error = 0, None
                 except Exception as e:
-                    self._error = e
+                    fails += 1
+                    if fails > 1:
+                        self.error = f"{type(e).__name__}: {e}"
                 self._slow_write = max(self._slow_write, time.perf_counter() - t)
             nxt += self.period
             now = time.perf_counter()
