@@ -29,6 +29,7 @@ class Letterbox:
         self._count = 0
         self._since = 0.0               # when the candidate first appeared
         self.active = False
+        self._seen = None               # (frame, its candidate bars)
 
     # --------------------------------------------------------------- probing --
     def _row_is_dark(self, raw, y):
@@ -91,6 +92,30 @@ class Letterbox:
             return self.rect()
         if now is None:
             now = time.monotonic()
+        if self._seen is None or self._seen[0] != raw:
+            self._seen = (raw, self._candidate(raw))
+        cand = self._seen[1]
+        if cand == self._cand:
+            self._count += 1
+        else:
+            self._cand = cand
+            self._count = 1
+            self._since = now
+
+        committed = (self.top, self.bottom, self.left, self.right)
+        if cand != committed:
+            # committing a crop takes patience; letting one go is quicker
+            if cand == (0, 0, 0, 0):
+                ready = self._count >= self.release
+            else:
+                ready = now - self._since >= self.hold_sec
+            if ready:
+                self.top, self.bottom, self.left, self.right = cand
+                self.active = any(cand)
+        return self.rect()
+
+    def _candidate(self, raw):
+        """The bars this one frame seems to have: (top, bottom, left, right)."""
 
         max_v = int(self.rows * self.max_frac)
         max_h = int(self.cols * self.max_frac)
@@ -129,25 +154,7 @@ class Letterbox:
             if y1 - y0 < 2 or x1 - x0 < 2 or self._brightest(raw, y0, y1, x0, x1) <= self.threshold + 8:
                 v = h = 0
 
-        cand = (v, v, h, h)
-        if cand == self._cand:
-            self._count += 1
-        else:
-            self._cand = cand
-            self._count = 1
-            self._since = now
-
-        committed = (self.top, self.bottom, self.left, self.right)
-        if cand != committed:
-            # committing a crop takes patience; letting one go is quicker
-            if cand == (0, 0, 0, 0):
-                ready = self._count >= self.release
-            else:
-                ready = now - self._since >= self.hold_sec
-            if ready:
-                self.top, self.bottom, self.left, self.right = cand
-                self.active = any(cand)
-        return self.rect()
+        return (v, v, h, h)
 
     def rect(self):
         return (self.left, self.top, self.cols - self.right, self.rows - self.bottom)

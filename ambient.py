@@ -114,9 +114,9 @@ DEFAULTS = {
     "dark_when_stopped": True, # Stop keeps streaming black instead of letting go;
                                # otherwise the mic and arm fall back to their own
                                # rainbow the moment the stream ends
-    "capture":    "auto",      # "auto" (DXGI, falling back to GDI) | "dxgi" | "gdi"
-                               # | "wgc" (Windows Graphics Capture, falling back to
-                               # DXGI then GDI; experimental - see README)
+    "capture":    "auto",      # "auto" / "dxgi" (Desktop Duplication, then WGC, then
+                               # GDI) | "wgc" (Windows Graphics Capture first)
+                               # | "gdi" (makes the whole screen stutter)
     "am8_light_off": True,     # switch the AM8 Pro's own lighting off whenever
                                # we let go (exit, shutdown, sleep), so it stays
                                # dark; back on when we take over. The BM38 has
@@ -127,9 +127,8 @@ DEFAULTS = {
     "low_priority": True,      # run below normal priority so a game always wins
     "pause_in_games": True,    # an exclusive-fullscreen game with no rule in
                                # game_rules: release the screen capture entirely
-                               # and hold the lights dark. A capture attached to
-                               # the monitor stops Windows giving a game its
-                               # direct display path, which feels like fewer Hz.
+                               # and hold the lights dark, so nothing at all is
+                               # captured while it runs.
     "game_rules": {},          # exe name -> "wgc" | "dxgi" | "gdi" | "off", applied
                                # while that program is in front - see games.py
     "config_version": 4,
@@ -342,9 +341,14 @@ class Smoother:
     def reset(self):
         """Drop smoothing state (used on blackout)."""
         self.prev = [(0.0, 0.0, 0.0)] * self.n
+        self._settled = None        # (input, smoothing) that no longer moves
+        self._out = []
 
     def __call__(self, colors):
         a = CFG["smoothing"]
+        if self._settled is not None and self._settled[0] is colors \
+                and self._settled[1] == a:
+            return self._out
         if len(colors) != len(self.prev):
             self.n = len(colors)
             self.reset()
@@ -358,7 +362,8 @@ class Smoother:
             nxt.append(s)
             out.append(tuple(0 if v < 0 else (255 if v > 255 else int(round(v)))
                             for v in s))
-        self.prev = nxt
+        self._settled = (colors, a) if nxt == prev else None
+        self.prev, self._out = nxt, out
         return out
 
 
@@ -468,6 +473,7 @@ class Engine:
             "monitor": 3, "bm38": 48, "am8": 12,
         }
         self.sm = {k: Smoother(n) for k, n in self.counts.items()}
+        self._graded = {}           # key -> (frame, settings, colours), see _colors
         self._orgb_last = {k: None for k in ORGB_KEYS}   # last frame we sent
         self._orgb_sent = {k: 0.0 for k in ORGB_KEYS}    # when we sent it
         self._last_mon = 0.0
@@ -874,7 +880,20 @@ class Engine:
         return out
 
     def _colors(self, raw, key):
-        cols = self.sm[key]([grade(c, key) for c in self.sample(raw, key, self.counts[key])])
+        """This frame's colours for a device. Sampled and graded only when the
+        screen or a setting they depend on changed; on a still screen just the
+        smoothing runs, until that has settled too."""
+        reg = CFG["regions"].get(key, DEFAULT_REGIONS[key])
+        s, gm, br, gain = settings_for(key)
+        uses = (self.content, self.counts[key], self.grab.mode, self.grab.vividness,
+                tuple(reg.values()), s, gm, br, tuple(gain),
+                CFG.get("black_floor", 0), CFG.get("hue_correct", True))
+        was = self._graded.get(key)
+        if was is None or was[0] != raw or was[1] != uses:
+            seen = self.sample(raw, key, self.counts[key])
+            graded = {c: grade(c, key) for c in set(seen)}      # neighbours often match
+            was = self._graded[key] = (raw, uses, [graded[c] for c in seen])
+        cols = self.sm[key](was[2])
         self.preview[key] = cols
         return cols
 
