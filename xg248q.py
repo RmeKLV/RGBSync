@@ -2,10 +2,13 @@
 
 Protocol per SignalRGB's ASUS_Monitor_Controller.js, which lists PID 0x186E.
 8-byte FEATURE reports, report ID 0x03. Three backlight LEDs.
-Register order is R, B, G (green and blue swapped), and the unlock/apply trio
-is sent at the START of a frame, with value 0x01.
+Register order is R, B, G (green and blue swapped). The unlock/apply trio is
+sent at the start of a frame, with value 0x01, and apply (0xA0) once more after
+the colours. OpenRGB's driver for this PID applies last too. With apply only at
+the start, a new colour waited for the next change on screen to be shown, or up
+to REFRESH_SEC on a still one.
 
-Each feature report costs ~1.15ms, so a naive full update is 12 writes / 13.9ms.
+Each feature report costs ~1.15ms, so a naive full update is 13 writes / 15ms.
 We track what the device already holds and only send registers that changed,
 which drops a typical frame to zero or a handful of writes.
 """
@@ -56,6 +59,7 @@ class XG248Q:
         self._cmd(0xA0, 0x01)
         for reg, val in changed.items():
             self._cmd(reg, val)
+        self._cmd(0xA0, 0x01)           # show them now
         self._held.update(changed)
         if len(changed) == len(regs):
             self._last_full = now
