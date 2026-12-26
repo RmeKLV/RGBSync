@@ -6,7 +6,8 @@ header carries the reverse-engineering notes this is built from.
 
 Why this exists at all: OpenRGB is usually installed as a LocalSystem service,
 and a service runs one detection pass at boot - a keyboard that enumerates late
-is simply absent from its device list until the next reboot, with no rescan.
+is simply absent from its device list until the next reboot, with no rescan, and
+one that reconnects stays listed on a dead handle that swallows every colour.
 Talking to the keyboard ourselves removes OpenRGB from the keyboard's path the
 same way it is already removed from the monitor's and both Fifine devices'.
 
@@ -75,7 +76,13 @@ class Apex3TKL(StreamDevice):
         packet = [self.CMD_COLOR, 0xFF]
         for (r, g, b) in colors:
             packet += [r & 0xFF, g & 0xFF, b & 0xFF]
-        self._write(packet, self.PKT)
+        try:
+            self._write(packet, self.PKT)
+        except Exception:
+            # not sent: the next frame must try again, not be skipped as
+            # unchanged, or the engine never sees five failures in a row
+            self._last, self._last_sent = None, 0.0
+            raise
         return 1
 
     def fill(self, r, g, b):

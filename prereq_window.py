@@ -57,7 +57,7 @@ class PrereqWindow(tk.Toplevel):
 
         self.note = ttk.Label(
             wrap, style="Muted.TLabel", justify="left", font=("Segoe UI", 8),
-            text=("OpenRGB is optional - only the motherboard, keyboard and mouse need it.\n"
+            text=("OpenRGB is optional - only the motherboard and mouse need it.\n"
                   "Installing goes through winget in a console window so you can see and "
                   "approve it; nothing is downloaded or run silently."))
         self.note.pack(anchor="w", pady=(10, 0))

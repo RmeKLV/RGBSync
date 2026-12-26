@@ -21,14 +21,15 @@ library, `ctypes`, and one bundled `hidapi.dll`.
 | Fifine BM38 boom arm | direct USB HID |
 | Fifine AM8 Pro microphone | direct USB HID |
 
-The keyboard takes whichever path is available — OpenRGB if it has the device, otherwise
-`apex3tkl.py` talks to it directly.
+The Apex 3 TKL is always driven directly by `apex3tkl.py`, even when OpenRGB lists it. Other Apex
+models go through OpenRGB.
 
 ## Why it talks to hardware directly
 
 OpenRGB is normally installed as a **LocalSystem service**, and a service runs one device-detection
 pass at boot and never rescans. A device that enumerates late — plugged in after boot, or slow to
 come up — is simply absent from OpenRGB's list until the next reboot, with no way to refresh it.
+A device that reconnects stays on the list, but the colours sent to it no longer arrive.
 Driving those devices over HID ourselves removes that failure mode entirely.
 
 ## Two failure modes it handles that most ambient-light tools don't

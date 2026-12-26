@@ -5,10 +5,11 @@
   direct HID   -> SteelSeries Apex 3 TKL, ASUS XG248Q backlight,
                   Fifine BM38 arm, Fifine AM8 Pro mic
 
-The keyboard takes whichever path is available: OpenRGB if it has the device,
-otherwise apex3tkl.py talks to it directly. OpenRGB is normally installed as a
-LocalSystem service, and a service scans for devices once at boot and never
-again, so "OpenRGB has it" is the less likely of the two.
+The Apex 3 TKL is always driven by apex3tkl.py, even when OpenRGB lists it.
+OpenRGB is normally installed as a LocalSystem service, and a service scans for
+devices once at boot and never again: a keyboard that has reconnected since is
+still listed, still accepts colours, and shows none of them. Other Apex models
+go through OpenRGB.
 
 Two things run on their own timers alongside the frame loop, both because a
 device can stop responding without anything reporting an error:
@@ -452,6 +453,7 @@ class Engine:
         self.mobo = self.kbd = self.mouse = None
         self.kbd_hid = None
         self._connect_orgb(first=True)
+        self._discover_kbd_hid()        # before OpenRGB: ours wins, see there
         self._discover_orgb()
 
         self.monitor = self._try("monitor", "XG248Q backlight (3)", XG248Q)
@@ -464,7 +466,6 @@ class Engine:
         self.am8 = self._try("am8", "Fifine AM8 Pro (12)",
                              lambda: _fifine_stream(AM8Pro, "am8"))
         self._am8_light(True)
-        self._discover_kbd_hid()
 
         self.counts = {
             "mobo": self.mobo.led_count if self.mobo else 4,
@@ -652,8 +653,7 @@ class Engine:
         except Exception as e:
             if first:
                 self.log(f"OpenRGB : not available ({e})")
-                self.log("OpenRGB : motherboard/mouse will be skipped "
-                         "(keyboard falls back to direct HID)")
+                self.log("OpenRGB : motherboard/mouse will be skipped")
             return False
 
     # Several plausible names per device: OpenRGB renames controllers between
@@ -687,6 +687,9 @@ class Engine:
                 self.found.setdefault(key, None)
                 continue
             d = self._find_orgb(key)
+            if key == "kbd" and d and "apex 3 tkl" in d.name.lower():
+                d = None        # only we drive this one: OpenRGB lists it even
+                                # when it is unplugged (see _discover_kbd_hid)
             setattr(self, key, d)
             if d:
                 mode = self.orgb.set_direct(d)
@@ -698,12 +701,13 @@ class Engine:
                 self.found[key] = None
 
     def _discover_kbd_hid(self):
-        """Keyboard fallback: talk to the Apex 3 TKL ourselves.
+        """Talk to the Apex 3 TKL ourselves, whether or not OpenRGB lists it.
 
-        Only when OpenRGB does not have it - if both paths were live they would
-        fight over the same interface. OpenRGB installed as a LocalSystem
-        service detects once at boot and never rescans, so this is the usual
-        case rather than the exotic one.
+        OpenRGB used to be preferred. As a LocalSystem service it detects once
+        at boot, so after the keyboard reconnects its handle is dead - and it
+        still lists the keyboard and accepts colours without an error, so there
+        is nothing to notice and fall back on. On our own handle the write
+        fails, and rescan reopens it.
         """
         if self.kbd is not None or self.kbd_hid is not None:
             return
@@ -726,6 +730,7 @@ class Engine:
             self.faults[key] = 0
         if not self.orgb:
             self._connect_orgb()
+        self._discover_kbd_hid()
         self._discover_orgb()
         if self.monitor is None:
             self.monitor = self._try("monitor", "XG248Q backlight (3)", XG248Q)
@@ -736,7 +741,6 @@ class Engine:
             self.am8 = self._try("am8", "Fifine AM8 Pro (12)",
                              lambda: _fifine_stream(AM8Pro, "am8"))
             self._am8_light(True)
-        self._discover_kbd_hid()
         gained = [k for k in DEVICE_KEYS if self.found.get(k) and not before[k]]
         for k in gained:
             n = self._count_for(k)

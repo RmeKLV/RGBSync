@@ -204,12 +204,12 @@ def run_checks():
                             "not found - the monitor and Fifine devices need it",
                             fix_copy_hidapi, "Copy from OpenRGB"))
 
-    # 4. OpenRGB installed  (optional - only for mobo / keyboard / mouse)
+    # 4. OpenRGB installed  (optional - only for mobo / mouse)
     if d:
         checks.append(Check("OpenRGB installed", OK, d))
     else:
         checks.append(Check("OpenRGB installed", WARN,
-                            "not found - optional, but needed for motherboard/keyboard/mouse",
+                            "not found - optional, but needed for motherboard/mouse",
                             fix_install_openrgb, "Install via winget"))
 
     # 5. SDK server
@@ -247,11 +247,6 @@ def run_checks():
             c.close()
             checks.append(Check("OpenRGB devices", OK if names else WARN,
                                 ", ".join(names) if names else "connected but no devices detected"))
-            if not any("apex" in n.lower() for n in names):
-                checks.append(Check(
-                    "Keyboard path", INFO,
-                    "OpenRGB does not list the Apex 3 TKL - RGB Sync drives it "
-                    "over raw HID instead, which needs nothing from OpenRGB"))
         except Exception as e:
             checks.append(Check("OpenRGB devices", FAIL, f"{type(e).__name__}: {e}"))
 
